@@ -28,6 +28,12 @@ window.__ModuleLoader__.load({
     const VIEWER_ROUTE = PREFIX + '/viewer'
     const STATUS_ROUTE = PREFIX + '/status'
 
+    /**
+     * 面板 id。侧栏图标（sidebar.panellist 的 id）与整页（main 的 key）
+     * 必须用同一个值，DSH 才能把两者对应起来。
+     */
+    const PANEL_ID = 'windows-desktop'
+
     const TEXT = 'var(--dsw-alias-label-primary)'
     const MUTED = 'var(--dsw-alias-label-secondary)'
     const LINE = 'var(--dsw-alias-border-l1)'
@@ -91,17 +97,61 @@ window.__ModuleLoader__.load({
       frame: { flex: 1, border: 'none', width: '100%', background: '#0f1115' },
     }
 
-    /** 侧栏图标：一块屏幕 + 一个绿点，与 icon.svg 同构。 */
-    function DesktopIcon() {
+    /**
+     * 侧栏图标：一块屏幕 + 一个状态点，与 icon.svg 同构。
+     *
+     * 关键契约：DSH 的 PanelIcon 用
+     *   renderSlot('sidebar.panellist', { size, active }, { only: id })
+     * 调用这里，外层 PanelRow 已经把它包成一个 <button>（带 tooltip、
+     * aria-current 和点击 selectPanel）。所以这里只能返回**图标本身**，
+     * 绝对不能再套 <button> —— 否则就是按钮嵌按钮，HTML 非法且会把
+     * 侧栏的 36px 行高撑坏。
+     */
+    function DesktopIcon({ size, active } = {}) {
+      const px = typeof size === 'number' && size > 0 ? size : 18
       return h(
         'svg',
-        { width: 18, height: 18, viewBox: '0 0 64 64', 'aria-hidden': 'true' },
-        h('rect', { x: 4, y: 10, width: 56, height: 38, rx: 4, fill: 'currentColor', opacity: 0.85 }),
+        {
+          width: px,
+          height: px,
+          viewBox: '0 0 64 64',
+          'aria-hidden': 'true',
+          style: { display: 'block' },
+        },
+        // 屏幕主体：未选中时用 currentColor 的柔和版本，选中时更亮。
+        h('rect', {
+          x: 4,
+          y: 10,
+          width: 56,
+          height: 38,
+          rx: 4,
+          fill: 'currentColor',
+          opacity: active ? 1 : 0.78,
+        }),
+        // 屏幕内的三块"内容"，用背景色反白。
         h('rect', { x: 9, y: 15, width: 21, height: 12, rx: 2, fill: 'var(--dsw-alias-bg-base)' }),
-        h('rect', { x: 34, y: 15, width: 21, height: 12, rx: 2, fill: 'var(--dsw-alias-bg-base)', opacity: 0.6 }),
-        h('rect', { x: 9, y: 31, width: 46, height: 12, rx: 2, fill: 'var(--dsw-alias-bg-base)', opacity: 0.4 }),
+        h('rect', {
+          x: 34,
+          y: 15,
+          width: 21,
+          height: 12,
+          rx: 2,
+          fill: 'var(--dsw-alias-bg-base)',
+          opacity: 0.6,
+        }),
+        h('rect', {
+          x: 9,
+          y: 31,
+          width: 46,
+          height: 12,
+          rx: 2,
+          fill: 'var(--dsw-alias-bg-base)',
+          opacity: 0.4,
+        }),
+        // 支架。
         h('rect', { x: 24, y: 50, width: 16, height: 3, rx: 1.5, fill: 'currentColor', opacity: 0.6 }),
         h('rect', { x: 17, y: 55, width: 30, height: 3, rx: 1.5, fill: 'currentColor', opacity: 0.6 }),
+        // 状态点：表示"这是一台正在被实时观看的机器"。
         h('circle', { cx: 53, cy: 12, r: 4.5, fill: '#35c759' }),
       )
     }
@@ -179,59 +229,23 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      // layout 提供 selectPanel，用来让侧栏图标点一下就跳到整页。
-      // 它是 DSH 的 Client 服务，缺失时下面的可选调用会静默降级。
-      inject: ['slots', 'layout'],
+      inject: ['slots'],
       apply(ctx) {
-        // 侧栏入口：点一下直接打开整页面板。
-        // DSH 的侧栏图标本身不带导航，需要显式调 layout.selectPanel。
-        const openPanel = () => {
-          try {
-            ctx.layout?.selectPanel?.('windows-desktop')
-          } catch {
-            // layout 服务不在时静默：用户仍可从侧栏手动进入。
-          }
-        }
-
-        function DesktopEntry() {
-          const Icon = DesktopIcon
-          return h(
-            'button',
-            {
-              type: 'button',
-              onClick: openPanel,
-              title: 'Windows 桌面',
-              'aria-label': 'Windows 桌面',
-              style: {
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                width: '100%',
-                padding: '6px 10px',
-                border: '1px solid transparent',
-                borderRadius: '7px',
-                background: 'transparent',
-                color: TEXT,
-                font: 'inherit',
-                fontSize: '12px',
-                cursor: 'pointer',
-                textAlign: 'left',
-              },
-            },
-            h(Icon),
-            h('span', null, 'Windows'),
-          )
-        }
-
+        // 侧栏入口。
+        //
+        // 只需要注册图标：DSH 的 PanelRow 会把它包成按钮，点击时自己调
+        // layout.selectPanel(id)，并维护 aria-current 与 tooltip。
+        // 早期版本在这里自己套了一层 button 并手动 selectPanel，
+        // 结果是按钮嵌按钮、点击触发两次。
         ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register(
-            { name: 'sidebar.panellist', id: 'windows-desktop', order: 27, label: 'Windows' },
-            DesktopEntry,
+            { name: 'sidebar.panellist', id: PANEL_ID, order: 27, label: 'Windows' },
+            DesktopIcon,
           ),
         )
-        // 整页。
+        // 整页：key 必须与上面的 id 一致，PanelRow 才能把图标和面板对应起来。
         ctx.slots.inject('main', () =>
-          ctx.slots.register({ name: 'main', key: 'windows-desktop', label: 'Windows' }, DesktopShell),
+          ctx.slots.register({ name: 'main', key: PANEL_ID, label: 'Windows' }, DesktopShell),
         )
       },
     }
