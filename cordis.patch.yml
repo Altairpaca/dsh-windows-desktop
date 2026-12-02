@@ -10,11 +10,11 @@
 #
 # 全部可调项都是普通对象（未声明 schemastery Config，与本机其它插件一致）。
 - insert:
-    - id: mcp-windows-desktop
+    - id: mcp-windows-desktop-next
       name: '@deepseek-ai/dsh-mcp-client'
       inject: [ credentials ]
       config:
-        serverName: windows
+        serverName: win
         transport: streamable-http
         # 本机回环端口，由插件维持的 SSH 隧道转发到被控机 agent 的 MCP 端口。
         url: http://127.0.0.1:18200/mcp

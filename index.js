@@ -124,13 +124,35 @@ export function apply(ctx, rawConfig = {}) {
     clearTimeout(channelRestartTimer)
     channelRestartTimer = setTimeout(() => {
       if (stopped) return
-      if (channel?.running) return
-      // 隧道可能也断了，一并重启（start 在运行中调用是幂等的）。
+      // 两条隧道各自独立看守：任何一条掉了都补起来，不因为另一条好着就不管。
+      // SshTunnel.start() 在运行中调用是幂等的，所以可以无脑调用。
       void frameTunnel.start().catch(() => {})
-      channel?.start()
+      void mcpTunnel.start().catch(() => {})
+      // 隧道可能换了端口，所以重建 channel 而不是复用旧的 URL。
+      if (channel === undefined || !channel.running) {
+        void frameKeyReady
+          .then((frameKey) => {
+            if (stopped) return
+            if (channel === undefined) channel = makeChannel(frameKey)
+            channel.start()
+          })
+          .catch(() => {})
+      }
     }, config.stream.restartDelayMs)
     channelRestartTimer.unref?.()
   }
+
+  /**
+   * 隧道自己也会掉（网络抖动、被控机休眠）。给它们各挂一个看守定时器，
+   * 避免出现「帧隧道活着、MCP 隧道死了但没人管」这种半死状态。
+   */
+  const tunnelWatchdog = setInterval(() => {
+    if (stopped) return
+    if (!frameTunnel.running) void frameTunnel.start().catch(() => {})
+    if (!mcpTunnel.running) void mcpTunnel.start().catch(() => {})
+    if (channel !== undefined && !channel.running) channel.start()
+  }, 15000)
+  tunnelWatchdog.unref?.()
 
   // 启动顺序：先隧道，再拉流。隧道失败也要让插件活着，只是画面显示错误。
   ctx.effect(() => {
@@ -148,6 +170,7 @@ export function apply(ctx, rawConfig = {}) {
     return () => {
       stopped = true
       clearTimeout(channelRestartTimer)
+      clearInterval(tunnelWatchdog)
       channel?.stop()
       frameTunnel.stop()
       mcpTunnel.stop()
@@ -282,6 +305,7 @@ export function apply(ctx, rawConfig = {}) {
     register('exact', `${prefix}/restart`, async (req, res) => {
       requirePost(req)
       await readJsonBody(req)
+      clearInterval(tunnelWatchdog)
       channel?.stop()
       frameTunnel.stop()
       mcpTunnel.stop()
@@ -313,22 +337,47 @@ export function apply(ctx, rawConfig = {}) {
   // ── 工具 ──────────────────────────────────────────────────────────────────
   // 两个工具都只读，且不把图片塞进工具结果：Agent 需要看画面时用 snapshot
   // 拿到路径再 read_image，避免每步都往上下文里塞一张 JPEG。
+  /** 把任意值渲染成一段文本，供工具卡片显示。 */
+  const asText = (lines) => [{ type: 'text', text: lines.filter(Boolean).join('\n') }]
+
   const tools = [
     {
       name: 'windows_desktop_status',
       description:
         '检查到 Windows 被控机的实时画面通道状态：隧道是否连通、是否已收到帧、帧序号、帧龄、最近错误。用于确认画面流是否正常，不返回图片。',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
+      timeoutMs: 10000,
+      isConcurrencySafe: () => true,
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (args, value) =>
+          asText([
+            `画面通道（${value.host ?? ''}）：${value.ready ? '已连' : '未连'}，`
+              + `${value.hasFrame ? `帧 #${value.sequence}，${value.frameAgeMs} ms 前，${Math.round((value.frameBytes ?? 0) / 1024)} KB` : '尚无帧'}`,
+            `隧道：帧 ${value.frameTunnel}；MCP ${value.mcpTunnel}`,
+            `观看者：${value.viewers}`,
+            value.errors?.length ? `最近错误：${value.errors.join(' / ')}` : '',
+          ]),
+      },
       async execute() {
         const status = channel?.status() ?? { ready: false, hasFrame: false }
+        const errors = [
+          ...(status.errors ?? []),
+          ...(frameTunnel.errors ?? []).slice(-2),
+          ...(mcpTunnel.errors ?? []).slice(-2),
+        ]
         return {
           ok: status.ready === true && status.hasFrame === true,
-          ...status,
+          host: config.host,
+          ready: status.ready ?? false,
+          hasFrame: status.hasFrame ?? false,
+          sequence: status.sequence ?? 0,
+          frameAgeMs: status.frameAgeMs ?? null,
+          frameBytes: status.frameBytes ?? null,
           viewers: viewers.size,
-          tunnel: {
-            frame: { running: frameTunnel.running, port: frameTunnel.boundPort },
-            mcp: { running: mcpTunnel.running, port: mcpTunnel.boundPort },
-          },
+          frameTunnel: frameTunnel.running ? `通 127.0.0.1:${frameTunnel.boundPort}` : '未连',
+          mcpTunnel: mcpTunnel.running ? `通 127.0.0.1:${mcpTunnel.boundPort}` : '未连',
+          errors: errors.slice(-5),
           viewerUrl: `${prefix}/viewer`,
         }
       },
@@ -346,6 +395,18 @@ export function apply(ctx, rawConfig = {}) {
           },
         },
         additionalProperties: false,
+      },
+      timeoutMs: 15000,
+      isConcurrencySafe: () => true,
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (args, value) =>
+          value.ok
+            ? asText([
+                `已保存最新一帧：${value.path}`,
+                `尺寸 ${Math.round(value.bytes / 1024)} KB，帧 #${value.sequence}，${value.ageMs} ms 前`,
+              ])
+            : asText([`取帧失败：${value.error ?? 'unknown'}`]),
       },
       async execute(args) {
         const frame = channel?.latestFrame
