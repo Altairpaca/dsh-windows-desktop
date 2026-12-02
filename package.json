@@ -38,6 +38,14 @@
     "automation"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Altairpaca/dsh-windows-desktop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Altairpaca/dsh-windows-desktop/issues"
+  },
+  "homepage": "https://github.com/Altairpaca/dsh-windows-desktop#readme",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

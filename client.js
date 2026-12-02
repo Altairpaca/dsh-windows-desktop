@@ -179,13 +179,54 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      // layout 提供 selectPanel，用来让侧栏图标点一下就跳到整页。
+      // 它是 DSH 的 Client 服务，缺失时下面的可选调用会静默降级。
+      inject: ['slots', 'layout'],
       apply(ctx) {
-        // 侧栏入口。
+        // 侧栏入口：点一下直接打开整页面板。
+        // DSH 的侧栏图标本身不带导航，需要显式调 layout.selectPanel。
+        const openPanel = () => {
+          try {
+            ctx.layout?.selectPanel?.('windows-desktop')
+          } catch {
+            // layout 服务不在时静默：用户仍可从侧栏手动进入。
+          }
+        }
+
+        function DesktopEntry() {
+          const Icon = DesktopIcon
+          return h(
+            'button',
+            {
+              type: 'button',
+              onClick: openPanel,
+              title: 'Windows 桌面',
+              'aria-label': 'Windows 桌面',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                width: '100%',
+                padding: '6px 10px',
+                border: '1px solid transparent',
+                borderRadius: '7px',
+                background: 'transparent',
+                color: TEXT,
+                font: 'inherit',
+                fontSize: '12px',
+                cursor: 'pointer',
+                textAlign: 'left',
+              },
+            },
+            h(Icon),
+            h('span', null, 'Windows'),
+          )
+        }
+
         ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register(
             { name: 'sidebar.panellist', id: 'windows-desktop', order: 27, label: 'Windows' },
-            DesktopIcon,
+            DesktopEntry,
           ),
         )
         // 整页。
