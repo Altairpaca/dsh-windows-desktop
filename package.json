@@ -1,7 +1,7 @@
 {
   "name": "dsh-windows-desktop",
   "version": "0.1.0",
-  "description": "Windows desktop for DeepSeek Harness: live screen stream plus the full Windows-MCP tool surface, installed as one plugin.",
+  "description": "Windows desktop for DeepSeek Harness: live screen stream plus a full native Windows tool surface (29 tools: keyboard/mouse, UIA, PowerShell, registry, process, file, clipboard), installed as one plugin.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -34,7 +34,8 @@
     "remote-desktop",
     "screencast",
     "mcp",
-    "windows-mcp"
+    "uia",
+    "automation"
   ],
   "license": "MIT",
   "dsh": {

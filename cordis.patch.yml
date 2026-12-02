@@ -1,7 +1,7 @@
 # dsh-windows-desktop —— Windows 桌面（实时画面 + 完整工具面）一条命令装上。
 #
 # 这个 patch 插入两个条目：
-#   1. mcp-windows-desktop   连被控机上的 agent（24 个工具）
+#   1. mcp-windows-desktop-next  连被控机上的 agent（29 个工具）
 #   2. windows-desktop       本插件：帧通道 + 画面路由 + 客户端页面
 #
 # 被控机侧只跑一个进程（agent/server.py），同时提供 MCP 与帧服务。
@@ -19,6 +19,8 @@
         # 本机回环端口，由插件维持的 SSH 隧道转发到被控机 agent 的 MCP 端口。
         url: http://127.0.0.1:18200/mcp
         headers:
+          # 与被控机 agent 的 --key 一致。默认复用同一个凭据项，
+          # 部署时把 agent 的 --key 设成这个值即可；也可改成独立条目。
           Authorization: 'Bearer ${credential:windows_mcp_token}'
         toolCallTimeoutMs: 180000
         startupTimeoutMs: 30000
@@ -41,7 +43,7 @@
         # 被控机自己的 tailnet 地址。隧道远端必须写这个，不能写 127.0.0.1
         # （Windows 回环不跨 Session：服务在 Session 1，sshd 在 Session 0）。
         remoteHost: '100.93.146.123'
-        # 被控机上 agent 的两个端口（避开 Windows-MCP 默认的 8000/8001）。
+        # 被控机上 agent 的两个端口（刻意避开 8000/8001，便于与旧方案并存迁移）。
         remoteMcpPort: 8200
         remoteFramePort: 8201
 

@@ -23,7 +23,10 @@ param(
     [int]$Fps = 8,
     [double]$Scale = 0.5,
     [int]$Quality = 70,
-    [string]$TaskName = "dsh_wd_agent"
+    [string]$TaskName = "dsh_wd_agent",
+    # 用 uv 建一个独立 Python 环境，不依赖机器上任何已有安装。
+    # 这是「完全替代 Windows-MCP」的关键：连它的 Python 都不用。
+    [switch]$Standalone
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +35,30 @@ function Say($msg, $color = "Gray") { Write-Host $msg -ForegroundColor $color }
 Say "==============================================" Cyan
 Say " dsh-windows-desktop  被控机部署" Cyan
 Say "==============================================" Cyan
+
+# ── 0. Standalone：建独立环境 ────────────────────────────────────────────────
+if ($Standalone) {
+    $venvDir = Join-Path $InstallDir "venv"
+    $venvPy = Join-Path $venvDir "Scripts\python.exe"
+    if (Test-Path $venvPy) {
+        Say "✓ 复用已有独立环境: $venvDir" Green
+    } else {
+        $uv = Get-Command uv -ErrorAction SilentlyContinue
+        if (-not $uv) {
+            Say "✗ -Standalone 需要 uv（https://docs.astral.sh/uv/）" Red
+            Say "  或去掉 -Standalone，用机器上已有的 Python" Yellow
+            exit 1
+        }
+        Say "创建独立环境（不依赖任何已有安装）..." Gray
+        New-Item -ItemType Directory -Force $InstallDir | Out-Null
+        & uv venv $venvDir --python 3.13 2>&1 | Out-Null
+        if (-not (Test-Path $venvPy)) { Say "✗ 独立环境创建失败" Red; exit 1 }
+        & uv pip install --python $venvPy fastmcp uiautomation pillow psutil pywin32 comtypes 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Say "✗ 依赖安装失败" Red; exit 1 }
+        Say "✓ 独立环境就绪: $venvDir" Green
+    }
+    $PythonPath = $venvPy
+}
 
 # ── 1. 定位 Python ────────────────────────────────────────────────────────────
 if ($PythonPath -ne "") {

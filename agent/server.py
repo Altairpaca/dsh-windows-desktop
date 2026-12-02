@@ -1162,7 +1162,31 @@ def main() -> None:
     mcp = build_mcp()
     sys.stderr.write("MCP_READY %s:%d\n" % (args.host, args.mcp_port))
     sys.stderr.flush()
-    mcp.run(transport="streamable-http", host=args.host, port=args.mcp_port, show_banner=False)
+    # MCP 端口同样要求密钥：它只绑 tailnet，但 tailnet 不是信任边界。
+    # 用与帧服务同一个 key，客户端在 Authorization 头里带 Bearer <key>。
+    middleware = []
+    if args.key:
+        from starlette.middleware import Middleware as _Middleware
+        from starlette.middleware.base import BaseHTTPMiddleware
+
+        class _KeyGuard(BaseHTTPMiddleware):
+            async def dispatch(self, request, call_next):
+                header = request.headers.get("authorization", "")
+                if not header.startswith("Bearer ") or header[7:] != args.key:
+                    from starlette.responses import JSONResponse
+
+                    return JSONResponse({"error": "missing or invalid bearer token"}, status_code=401)
+                return await call_next(request)
+
+        middleware.append(_Middleware(_KeyGuard))
+
+    mcp.run(
+        transport="streamable-http",
+        host=args.host,
+        port=args.mcp_port,
+        show_banner=False,
+        middleware=middleware or None,
+    )
 
 
 if __name__ == "__main__":

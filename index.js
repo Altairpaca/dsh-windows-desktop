@@ -9,7 +9,7 @@
  *   │  FrameChannel ─────────┼───────────▶│  监听 tailnet:8001       │
  *   │   拉 127.0.0.1:18001   │  18001     │  ImageGrab → JPEG        │
  *   │                        │            │                          │
- *   │  dsh-mcp-client ───────┼───────────▶│ Windows-MCP :8000        │
+ *   │  dsh-mcp-client ───────┼───────────▶│ agent MCP :8200          │
  *   │   连 127.0.0.1:18000   │  18000     │  （21 个工具）           │
  *   └────────────────────────┘            └──────────────────────────┘
  *
@@ -22,7 +22,7 @@
  *
  * ── 职责边界 ──────────────────────────────────────────────────────────────
  *   本插件：帧通道 + 隧道 + 画面路由 + 抓屏页 + 两个只读工具。
- *   不实现键鼠：那是 Windows-MCP 的 21 个工具，由 cordis.patch.yml 里的
+ *   工具面全部由被控机 agent 提供（29 个），由 cordis.patch.yml 里的
  *   mcp-windows-desktop 条目接入。
  */
 
@@ -385,7 +385,7 @@ export function apply(ctx, rawConfig = {}) {
     {
       name: 'windows_desktop_snapshot',
       description:
-        '把当前远端桌面的最新一帧写成本地 JPEG 文件并返回绝对路径，供 read_image 查看。比调用 Windows-MCP 的 Screenshot 更快，因为它直接复用已经在跑的帧通道，不触发一次新的远端抓屏。',
+        '把当前远端桌面的最新一帧写成本地 JPEG 文件并返回绝对路径，供 read_image 查看。直接复用已经在跑的帧通道，不触发一次新的远端抓屏，所以比 screenshot 工具更快。',
       parameters: {
         type: 'object',
         properties: {

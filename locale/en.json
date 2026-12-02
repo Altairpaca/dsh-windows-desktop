@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Windows desktop",
-    "description": "Streams a Windows machine's screen into DeepSeek Harness and adds the full Windows-MCP tool set, so one install gives an agent both a live view and keyboard, mouse, shell, registry, process and file tools.",
+    "description": "Streams a Windows machine screen into DeepSeek Harness and provides a full native Windows tool surface (29 tools: keyboard/mouse, UIA, PowerShell, registry, process, file, clipboard). One plugin, one agent on the target machine.",
     "detail": "docs/DETAIL.md"
   }
 }

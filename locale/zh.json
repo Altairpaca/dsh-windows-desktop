@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Windows 桌面",
-    "description": "把一台 Windows 电脑的画面实时接进 DeepSeek Harness，同时带上完整的 Windows-MCP 工具面——装一个插件，智能体既能看见画面，也能用键盘鼠标、命令行、注册表、进程与文件工具。",
+    "description": "把一台 Windows 电脑的画面实时接进 DeepSeek Harness，同时提供完整的原生 Windows 工具面（29 个：键鼠、UIA、PowerShell、注册表、进程、文件、剪贴板）。装一个插件，被控机只需部署一个 agent。",
     "detail": "docs/DETAIL.md"
   }
 }
