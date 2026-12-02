@@ -335,6 +335,16 @@ _HIVES = {
 }
 
 
+def _decode_console(raw: bytes) -> str:
+    """解码子进程输出：先 UTF-8，失败再 GBK，最后宽松替换。"""
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 def _split_hive(key_path: str):
     hive_name, _, sub = key_path.partition("\\")
     return _HIVES.get(hive_name.upper()), sub
@@ -633,7 +643,10 @@ def build_mcp():
             completed = subprocess.run(
                 [
                     "powershell.exe", "-NoProfile", "-NonInteractive",
-                    "-ExecutionPolicy", "Bypass", "-Command", command,
+                    "-ExecutionPolicy", "Bypass",
+                    # 强制 UTF-8 输出，否则中文 Windows 默认按 GBK 写管道，
+                    # 到这边按 UTF-8 解码就是一堆问号。
+                    "-Command", "$OutputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " + command,
                 ],
                 capture_output=True,
                 timeout=timeout,
@@ -643,8 +656,8 @@ def build_mcp():
         return {
             "ok": completed.returncode == 0,
             "exitCode": completed.returncode,
-            "stdout": completed.stdout.decode("utf-8", "replace")[-20000:],
-            "stderr": completed.stderr.decode("utf-8", "replace")[-8000:],
+            "stdout": _decode_console(completed.stdout)[-20000:],
+            "stderr": _decode_console(completed.stderr)[-8000:],
         }
 
     # ── 注册表 ───────────────────────────────────────────────────────────────
