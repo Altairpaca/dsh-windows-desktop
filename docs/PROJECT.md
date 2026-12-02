@@ -1,6 +1,6 @@
 # 立项：dsh-windows-desktop
 
-> 状态：M1 完成（可安装、可用、已实测）
+> 状态：**目标达成** —— 可完整替代 Windows-MCP，且不依赖它
 > 立项：2026-12-02
 
 ## 目标
@@ -25,12 +25,32 @@
 - [x] 双隧道（MCP 18200 + 帧 18201）各自看守与重连
 - [x] 中文 PowerShell 输出、UIA 中文窗口标题正常
 
-### ⬜ M2 体验
+### ✅ M2 体验（部分）
 
+- [x] 一键部署脚本 `agent/install.ps1`（含 -Standalone 独立环境）
+- [x] 自助鉴权（MCP Bearer + 帧 X-Frame-Key）
 - [ ] 侧栏页面自动打开（现在要点图标）
 - [ ] 多被控机
-- [ ] 一键部署脚本（`agent/install.ps1`）
 - [ ] 帧参数热改
+
+## 目标达成核查（2026-12-02）
+
+| 目标条件 | 状态 | 证据 |
+|---|---|---|
+| 全套工具面 | ✅ | 29 个工具，12 类全覆盖 |
+| 实时画面直播 | ✅ | 11–13 fps，帧龄 <200ms |
+| 被控机只需一个 agent | ✅ | `agent/` 只有 server.py + install.ps1 |
+| DSH 侧一条命令 | ✅ | `install_bundle` → applied |
+| 不依赖 Windows-MCP | ✅ | agent 用自有 venv，`依赖 windows-mcp: False` |
+
+**不再依赖的证据**：agent 的解释器是
+`F:\Tools\dsh-windows-desktop\venv\Scripts\python.exe`，
+不是 Windows-MCP 的 Python。
+
+## 工具面对照 Windows-MCP（20 项）
+
+覆盖 19 项，唯一不对应的是 `ControlStatus`（人工接管状态机，本插件无此模型）。
+另有扩展：`registry_write`、`drag`、`multi_select`、`multi_edit`。
 
 ## 架构迭代记录
 

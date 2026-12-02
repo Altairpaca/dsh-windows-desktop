@@ -1,99 +1,93 @@
 # 被控机部署（Windows）
 
-本插件在 DSH 主机上跑，但**抓屏和键鼠必须发生在被控机的 Session 1 里**。
-经 SSH 拉起的进程在 Session 0，`ImageGrab.grab()` 会抛 `OSError: screen grab failed`，
-`SendInput` 也点不到桌面 —— 所以必须由计划任务以交互身份拉起。
+一句话：`.\install.ps1 -Key <密钥> -Standalone`
 
-## 一、装依赖
+本文说明它做了什么、以及出问题时怎么查。
 
-被控机上需要 `fastmcp`、`uiautomation`、`pillow`、`psutil`、`pywin32`、`comtypes`。
-如果机器上已装过 Windows-MCP，前装依赖基本都在，只需补 `uiautomation`：
+## 为什么需要单独的 agent
+
+抓屏和键鼠**必须发生在被控机的 Session 1**（有交互桌面的会话）：
+
+- 插件跑在 DSH 主机（Linux）上，物理上看不到 Windows 屏幕；
+- 经 SSH 拉起的进程在 Session 0，`ImageGrab.grab()` 抛 `OSError: screen grab failed`，
+  `SendInput` 也点不到桌面；
+- 只有计划任务用 `/it` 拉起的进程在 Session 1。
+
+所以被控机上必须常驻一个 agent，由计划任务以交互身份拉起。
+
+## 快速开始
 
 ```powershell
-$py = "$env:USERPROFILE\AppData\Roaming\uv\tools\windows-mcp\Scripts\python.exe"
-uv pip install --python "$py" uiautomation
+# 在被控机上，普通 PowerShell 窗口即可
+cd <本目录>
+.\install.ps1 -Key <密钥> -Standalone
 ```
 
-验证：
+`-Standalone` 用 uv 建独立 Python 环境（Python 3.13），**不依赖机器上任何已有安装** ——
+连 Windows-MCP 的 Python 都不需要。
 
-```powershell
-& $py -c "import fastmcp, uiautomation, psutil, win32clipboard, PIL; print('OK')"
-```
+没有 uv 时去掉 `-Standalone`，用机器上已有的 Python（需有 fastmcp / uiautomation 等）。
 
-## 二、放文件
+## 密钥从哪来
 
-把 `agent/server.py` 传到被控机，例如 `F:\Tools\dsh-windows-desktop\server.py`。
+三处必须是同一个值：
 
-## 三、取鉴权密钥
+1. 被控机 `install.ps1 -Key <值>`
+2. DSH 侧 profile 的 `cordis.patch.yml` → `windows-desktop.config.auth.frameKey`
+3. DSH 凭据 `~/.dsh/.credentials.yaml` → `windows_desktop_key`（MCP 用它做 Bearer）
 
-密钥要两边一致：被控机作为 `--key`，DSH 侧作为 `config.auth.frameKey`。
+插件首次运行会自动生成一把并存在：
+`~/.dsh/cache/dsh-windows-desktop/frame.key`
 
-```bash
-# 在 DSH 主机上
-cat ~/.dsh/cache/dsh-windows-desktop/frame.key
-```
-
-如果文件不存在，先让插件跑一次（它会自动生成），或自己造一把：
+自己造也行：
 
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(24))"
 ```
 
-## 四、注册为常驻服务
+## 脚本做什么
 
-**关键是 `/it`** —— 没有它，任务跑在 Session 0，抓屏会失败。
+1. **依赖检查**：`-Standalone` 时建 venv 并装 fastmcp/uiautomation/pillow/psutil/pywin32/comtypes
+2. **放置 server.py** 到 `-InstallDir`（默认 `%USERPROFILE%\dsh-windows-desktop`）
+3. **清理旧实例**：删旧计划任务 + 杀所有指向本插件 server.py 的进程（三轮复查）
+4. **注册计划任务**：优先 `onlogon`（开机自启，需管理员），失败降级为 `once`
+5. **启动并自检**：过四关才报成功
+   - 端口监听
+   - 运行在 Session 1
+   - 工作进程（真正监听的那个）存活
+   - 已出帧（seq > 0 且有尺寸）
 
-```powershell
-$py  = "$env:USERPROFILE\AppData\Roaming\uv\tools\windows-mcp\Scripts\python.exe"
-$srv = "F:\Tools\dsh-windows-desktop\server.py"
-$key = "把第三步拿到的密钥粘这里"
-$host = "100.93.146.123"   # 本机 tailnet 地址，tailscale ip -4 查
+## 端口
 
-$action = "`"$py`" `"$srv`" --host $host --mcp-port 8200 --frame-port 8201 --key $key --fps 8 --scale 0.5 --quality 70"
-schtasks /create /tn dsh_wd_agent /tr $action /sc onlogon /it /rl limited /f
-schtasks /run /tn dsh_wd_agent
-```
-
-验证：
-
-```powershell
-netstat -an | Select-String ":8200|:8201"       # 两个端口都应 LISTENING
-Get-Process python | ForEach-Object { $_.SessionId }   # 应该是 1
-```
-
-## 五、确认是 Session 1
-
-这是最容易踩的坑。用 MCP 调一次 `powershell` 工具，看它报告什么：
-
-```powershell
-(Get-Process -Id $PID).SessionId
-```
-
-返回 `1` 才对。返回 `0` 说明计划任务没带 `/it`，删掉重建。
-
-## 端口说明
-
-默认用 **8200（MCP）/ 8201（帧）**，刻意避开 Windows-MCP 的 8000/8001，
-这样它可以和现有 Windows-MCP 并存，互不干扰。
+默认 **8200（MCP）/ 8201（帧）**，刻意避开 Windows-MCP 的 8000/8001，
+所以两者可以并存，迁移期不打架。
 
 ## 排查
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `ModuleNotFoundError: uiautomation` | 依赖没装到该 Python | 用 `uv pip install --python <该python>` |
+| `ModuleNotFoundError: uiautomation` | 依赖没装 | 用 `-Standalone` 重跑 |
 | `capture error: screen grab failed` | 跑在 Session 0 | 重建任务，确认带 `/it` |
-| 端口不监听 | 端口被占 | 换 `--mcp-port`/`--frame-port`，同步改 DSH 侧配置 |
-| DSH 侧 403 | 两边 key 不一致 | 核对 `--key` 与 `config.auth.frameKey` |
-| 画面黑屏 | 锁屏或显示器休眠 | 需要解锁；这是 Windows 的限制 |
-| `尚未调用 CoInitialize` | 线程没初始化 COM | 已在代码里 `_ensure_com()` 处理；若复现请报 issue |
+| `schtasks: Access is denied` | 无管理员 | 脚本会自动降级为 `once`，可忽略 |
+| 端口不监听 | 端口被占 | 改 `-McpPort`/`-FramePort`，同步改 DSH 侧配置 |
+| DSH 侧 401 | key 不一致 | 核对三处 key |
+| DSH 侧 403 | 帧服务 key 不一致 | 同上 |
+| 画面黑屏 | 锁屏或显示器休眠 | 需解锁；Windows 的限制 |
+| 重启后失效 | 装成了 `once` 任务 | 用管理员重跑，或用 `onlogon` |
+
+查看日志：
+
+```powershell
+schtasks /query /tn dsh_wd_agent /v /fo list
+```
 
 ## 卸载
 
 ```powershell
 schtasks /delete /tn dsh_wd_agent /f
-Get-Process python | ForEach-Object {
+Get-Process python* | Where-Object {
   $c = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine
-  if ($c -like "*dsh-windows-desktop*") { Stop-Process -Id $_.Id -Force }
-}
-Remove-Item -Recurse -Force F:\Tools\dsh-windows-desktop
+  $c -like "*dsh-windows-desktop*server.py*"
+} | Stop-Process -Force
+Remove-Item -Recurse -Force <InstallDir>
 ```

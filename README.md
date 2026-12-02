@@ -3,10 +3,11 @@
 给 DeepSeek Harness 装上「一台 Windows 电脑」：**实时画面 + 完整工具面**，装一个插件就够。
 
 完整替代 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，并且多了一直可见的画面。
+**不再依赖它**：被控机用自己的 Python 环境（`-Standalone`），连它的解释器都不用。
 
 ## 能力
 
-**24 个工具**（比 Windows-MCP 的 21 个更全）：
+**29 个工具**：
 
 | 类别 | 工具 |
 |---|---|
@@ -19,16 +20,30 @@
 | 进程 | `list_processes`、`kill_process` |
 | 文件 | `read_file`、`write_file`、`list_dir` |
 | 剪贴板 | `clipboard_get`、`clipboard_set` |
+| 等待 | `wait`、`wait_for`（条件轮询窗口/元素） |
+| 批量 | `multi_select`、`multi_edit` |
+| 通知 | `notification`（Windows toast） |
 
 **实时画面**：`/plugins/dsh-windows-desktop/viewer`，原生 MJPEG 播放，8–13 fps。
 
 ## 安装
 
+**DSH 侧（一条命令）**：
+
 ```bash
 dsh plugin --profile <profile> add <本目录>
 ```
 
-然后按 [agent/DEPLOY.md](agent/DEPLOY.md) 在被控机上部署一次 agent。
+**被控机（一条命令）**：
+
+```powershell
+.\install.ps1 -Key <密钥> -Standalone
+```
+
+`-Standalone` 会用 uv 建一个独立 Python 环境，不依赖机器上任何已有安装。
+自检会过四关：依赖 → 端口 → Session 1 → 出帧。
+
+不带 `-Standalone` 则使用机器上已有的 Python（需有 fastmcp/uiautomation 等）。
 
 ## 架构
 
