@@ -345,6 +345,42 @@ def _decode_console(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
+
+def _ps_quote(text: str) -> str:
+    """把字符串包成 PowerShell 单引号字面量（单引号内加倍转义）。"""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def _bounds_of(control) -> list | None:
+    """读控件的屏幕矩形，失败返回 None。"""
+    try:
+        rect = control.BoundingRectangle
+        return [rect.left, rect.top, rect.right, rect.bottom]
+    except Exception:
+        return None
+
+
+def _find_control(scope, needle: str, want_enabled: bool = False, max_nodes: int = 1200):
+    """在 UIA 子树里找第一个名字匹配的控件；depth-first，有节点上限。"""
+    stack = [scope]
+    seen = 0
+    while stack and seen < max_nodes:
+        node = stack.pop()
+        seen += 1
+        try:
+            name = (node.Name or "").lower()
+            if needle == "" or needle in name:
+                if not want_enabled or node.IsEnabled:
+                    return node
+        except Exception:
+            pass
+        try:
+            stack.extend(node.GetChildren())
+        except Exception:
+            continue
+    return None
+
+
 def _split_hive(key_path: str):
     hive_name, _, sub = key_path.partition("\\")
     return _HIVES.get(hive_name.upper()), sub
@@ -910,6 +946,182 @@ def build_mcp():
                 },
             },
             "monitors": _user32.GetSystemMetrics(80),
+        }
+
+
+    # ── 等待与条件轮询 ───────────────────────────────────────────────────────
+
+    @mcp.tool
+    def wait(seconds: float = 1.0) -> dict:
+        """Pause execution for a specified duration in seconds.
+
+        Use when waiting for: applications to launch/load, UI animations to
+        complete, page content to render, dialogs to appear, or between rapid
+        actions. Prefer wait_for when you know what you are waiting for.
+
+        Args:
+            seconds: how long to wait (0-60).
+        """
+        span = max(0.0, min(60.0, float(seconds)))
+        time.sleep(span)
+        return {"ok": True, "waitedSeconds": span}
+
+    @mcp.tool
+    def wait_for(
+        text: str = "",
+        condition: str = "text_exists",
+        timeout_seconds: float = 10.0,
+        window_name: str = "",
+    ) -> dict:
+        """Wait until a UI condition is satisfied, polling the accessibility tree.
+
+        Conditions: text_exists, active_window, element_exists, element_enabled,
+        focused_element. Provide text and/or window_name depending on the condition.
+
+        Args:
+            text: the name/text to look for (case-insensitive substring).
+            condition: text_exists, active_window, or any of the element_* forms.
+            timeout_seconds: how long to poll before giving up (0.5-60).
+            window_name: restrict the search to one top-level window.
+        """
+        _ensure_com()
+        deadline = time.time() + max(0.5, min(60.0, float(timeout_seconds)))
+        interval = 0.25
+        needle = text.lower()
+        last_error = ""
+
+        while time.time() < deadline:
+            try:
+                root = auto.GetRootControl()
+                scope = root
+                if window_name:
+                    scope = None
+                    for window in root.GetChildren():
+                        if window_name.lower() in (window.Name or "").lower():
+                            scope = window
+                            break
+                    if scope is None:
+                        time.sleep(interval)
+                        continue
+
+                if condition == "active_window":
+                    target = auto.GetForegroundControl()
+                    name = (target.Name or "") if target else ""
+                    if needle == "" or needle in name.lower():
+                        return {"ok": True, "matched": True, "title": name}
+                elif condition in ("element_enabled", "focused_element"):
+                    found = _find_control(scope, needle, want_enabled=condition == "element_enabled")
+                    if found is not None:
+                        return {
+                            "ok": True,
+                            "matched": True,
+                            "name": found.Name or "",
+                            "bounds": _bounds_of(found),
+                        }
+                else:  # text_exists / element_exists
+                    found = _find_control(scope, needle)
+                    if found is not None:
+                        return {
+                            "ok": True,
+                            "matched": True,
+                            "name": found.Name or "",
+                            "type": found.ControlTypeName,
+                            "bounds": _bounds_of(found),
+                        }
+            except Exception as exc:
+                last_error = str(exc)
+            time.sleep(interval)
+
+        return {
+            "ok": True,
+            "matched": False,
+            "timedOut": True,
+            "condition": condition,
+            "text": text,
+            "error": last_error or None,
+        }
+
+    # ── 批量操作 ─────────────────────────────────────────────────────────────
+
+    @mcp.tool
+    def multi_select(coords: list, press_ctrl: bool = True) -> dict:
+        """Select several items in a row, optionally holding Ctrl.
+
+        Args:
+            coords: list of [x, y] pairs in absolute screen pixels.
+            press_ctrl: hold Ctrl between clicks (multi-select) instead of plain clicks.
+        """
+        if not isinstance(coords, list) or not coords:
+            return {"ok": False, "error": "coords must be a non-empty list of [x, y]"}
+        points = [(int(pair[0]), int(pair[1])) for pair in coords if len(pair) >= 2]
+        if press_ctrl:
+            _key_down(_VK["CTRL"])
+        try:
+            for x, y in points:
+                click_at(x, y)
+                time.sleep(0.06)
+        finally:
+            if press_ctrl:
+                _key_up(_VK["CTRL"])
+        return {"ok": True, "clicked": len(points)}
+
+    @mcp.tool
+    def multi_edit(fields: list) -> dict:
+        """Enter text into several input fields in order.
+
+        Args:
+            fields: list of {"x": int, "y": int, "text": str, "clear": bool?}
+        """
+        if not isinstance(fields, list) or not fields:
+            return {"ok": False, "error": "fields must be a non-empty list"}
+        written = 0
+        for index, field in enumerate(fields):
+            try:
+                x, y = int(field["x"]), int(field["y"])
+                text = str(field.get("text", ""))
+            except (KeyError, TypeError, ValueError):
+                return {"ok": False, "error": "field %d needs x, y and text" % index, "written": written}
+            click_at(x, y)
+            time.sleep(0.12)
+            if field.get("clear", True):
+                send_key("A", ["CTRL"])
+                time.sleep(0.05)
+            type_unicode(text)
+            written += 1
+        return {"ok": True, "written": written}
+
+    # ── 通知 ─────────────────────────────────────────────────────────────────
+
+    @mcp.tool
+    def notification(title: str, message: str, app_id: str = "") -> dict:
+        """Send a Windows toast notification.
+
+        Args:
+            title: the heading.
+            message: the body text.
+            app_id: a registered AppUserModelID. Defaults to PowerShell's,
+                which renders reliably without registering anything.
+        """
+        # 用 PowerShell 的 AppID 做默认，避免手工注册 AppUserModelID。
+        app = app_id or r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+        script = (
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null;"
+            "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+            "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+            "$n=$t.GetElementsByTagName('text');"
+            "$n.Item(0).AppendChild($t.CreateTextNode(%s)) | Out-Null;"
+            "$n.Item(1).AppendChild($t.CreateTextNode(%s)) | Out-Null;"
+            "$toast=[Windows.UI.Notifications.ToastNotification]::new($t);"
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier(%s).Show($toast)"
+        ) % (_ps_quote(title), _ps_quote(message), _ps_quote(app))
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=30,
+        )
+        return {
+            "ok": completed.returncode == 0,
+            "stderr": _decode_console(completed.stderr)[-1000:],
         }
 
     return mcp
