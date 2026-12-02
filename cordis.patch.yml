@@ -19,9 +19,10 @@
         # 本机回环端口，由插件维持的 SSH 隧道转发到被控机 agent 的 MCP 端口。
         url: http://127.0.0.1:18200/mcp
         headers:
-          # 与被控机 agent 的 --key 一致。默认复用同一个凭据项，
-          # 部署时把 agent 的 --key 设成这个值即可；也可改成独立条目。
-          Authorization: 'Bearer ${credential:windows_mcp_token}'
+          # 与被控机 agent 的 --key 必须一致。
+          # 插件首次运行会生成 ~/.dsh/cache/dsh-windows-desktop/frame.key，
+          # 把这个值同时写进 agent 的 --key 与这里的凭据项即可。
+          Authorization: 'Bearer ${credential:windows_desktop_key}'
         toolCallTimeoutMs: 180000
         startupTimeoutMs: 30000
         # 被控机不在线时不要让整个 profile 起不来。
