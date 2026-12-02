@@ -135,14 +135,35 @@ if ($LASTEXITCODE -eq 0) {
     Say "  已删除旧计划任务" DarkGray
 }
 $ErrorActionPreference = $prevEap
-Get-Process python -ErrorAction SilentlyContinue | ForEach-Object {
-    $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" -ErrorAction SilentlyContinue).CommandLine
-    if ($cmd -like "*dsh-windows-desktop*server.py*") {
-        Stop-Process -Id $_.Id -Force
-        Say "  已停止旧进程 PID $($_.Id)" DarkGray
+# 杀掉所有指向本插件 server.py 的进程（不限于当前 InstallDir：
+# 换了目录重装时，旧目录的实例也必须清掉，否则两个实例抢同一组端口）。
+# 杀完复查，最多三轮，避免有进程在杀的过程中被重新拉起而漏网。
+function Get-AgentProcesses {
+    Get-Process python -ErrorAction SilentlyContinue | Where-Object {
+        $c = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" -ErrorAction SilentlyContinue).CommandLine
+        $c -like "*dsh-windows-desktop*server.py*"
     }
 }
-Start-Sleep -Seconds 2
+for ($round = 1; $round -le 3; $round++) {
+    $agents = @(Get-AgentProcesses)
+    if ($agents.Count -eq 0) { break }
+    foreach ($p in $agents) {
+        try {
+            Stop-Process -Id $p.Id -Force -ErrorAction Stop
+            Say "  已停止旧进程 PID $($p.Id)" DarkGray
+        } catch {
+            Say "  ⚠ 无法停止 PID $($p.Id)：$($_.Exception.Message)" Yellow
+        }
+    }
+    Start-Sleep -Milliseconds 800
+}
+$left = @(Get-AgentProcesses)
+if ($left.Count -gt 0) {
+    Say "✗ 仍有 $($left.Count) 个实例无法停止，请手工结束：" Red
+    $left | ForEach-Object { Say "    PID $($_.Id)" Red }
+    exit 1
+}
+Start-Sleep -Seconds 1
 
 # ── 6. 注册计划任务（关键：/it）───────────────────────────────────────────────
 Say "`n注册计划任务（/it = 在交互会话里运行）..." Gray
@@ -211,6 +232,16 @@ if ($procs) {
         exit 1
     }
     Say "✓ 运行在 Session $($sessions -join ',')（有交互桌面）" Green
+
+    # schtasks 会额外留下一个空壳 python（几 MB、不监听端口），
+    # 这里只把真正监听端口的那个认作工作进程，避免误报双实例。
+    $owned = (Get-NetTCPConnection -LocalPort $FramePort -State Listen -ErrorAction SilentlyContinue).OwningProcess
+    if ($owned) {
+        $worker = Get-Process -Id $owned -ErrorAction SilentlyContinue
+        if ($worker) {
+            Say "✓ 工作进程 PID $($worker.Id)（$([math]::Round($worker.WorkingSet64/1MB))MB）负责监听" Green
+        }
+    }
 } else {
     Say "✗ 找不到 agent 进程" Red
     exit 1
