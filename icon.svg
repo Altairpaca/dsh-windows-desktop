@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Windows desktop">
+  <defs>
+    <linearGradient id="scr" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4c8dff"/>
+      <stop offset="1" stop-color="#2b6bd8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="10" width="56" height="38" rx="4" fill="url(#scr)"/>
+  <rect x="9" y="15" width="21" height="12" rx="2" fill="#ffffff" fill-opacity=".92"/>
+  <rect x="34" y="15" width="21" height="12" rx="2" fill="#ffffff" fill-opacity=".55"/>
+  <rect x="9" y="31" width="46" height="12" rx="2" fill="#ffffff" fill-opacity=".35"/>
+  <rect x="24" y="50" width="16" height="3" rx="1.5" fill="#8fa6c4"/>
+  <rect x="17" y="55" width="30" height="3" rx="1.5" fill="#8fa6c4"/>
+  <circle cx="53" cy="12" r="4.5" fill="#35c759"/>
+</svg>

@@ -1,0 +1,71 @@
+# dsh-windows-desktop —— Windows 桌面（实时画面 + 完整工具面）一条命令装上。
+#
+# 两件事一起做：
+#   1. mcp-windows-desktop  把 Windows-MCP 当作 MCP server 接进来（21 个工具原样可用）
+#   2. windows-desktop      本插件：把远端画面做成 DSH 里的实时流 + 一个客户端页面
+#
+# 画面从哪来：Windows-MCP 跑在被控机（Session 1），本插件跑在 DSH 主机（Linux）。
+# 所以本插件自己维护一条到被控机的「帧通道」，不依赖 MCP 的请求/响应模型。
+# 通道实现见 lib/frame-channel.js：ssh exec 拉起的远端抓屏循环，stdout 即帧字节流。
+#
+# 全部可调项都是普通对象（未声明 schemastery Config，与本机其它插件一致）；改这里即改默认值。
+- insert:
+    - id: mcp-windows-desktop
+      name: '@deepseek-ai/dsh-mcp-client'
+      inject: [ credentials ]
+      config:
+        serverName: windows
+        transport: streamable-http
+        # 本机回环端口，由 lib/tunnel.js 维持的 SSH 隧道转发到被控机的 Windows-MCP。
+        url: http://127.0.0.1:18000/mcp
+        headers:
+          Authorization: 'Bearer ${credential:windows_mcp_token}'
+        toolCallTimeoutMs: 180000
+        startupTimeoutMs: 45000
+        # 被控机不在线时不要让整个 profile 起不来。
+        failOnStartupError: false
+        expandTemplates: true
+
+    - id: windows-desktop
+      name: 'dsh-windows-desktop'
+      config:
+        enabled: true
+
+        # ── 被控机 ────────────────────────────────────────────────────────
+        # ssh 别名（本机 ~/.ssh/config 里已配置、且已部署 Windows-MCP 的机器）。
+        host: 'altairpaca'
+        # Windows 侧用于抓屏的 Python 解释器（Windows-MCP 自带的那个即可，
+        # 它已经依赖 Pillow；不需要额外安装任何东西）。
+        remotePython: '%USERPROFILE%\\AppData\\Roaming\\uv\\tools\\windows-mcp\\Scripts\\python.exe'
+
+        # ── 帧通道 ────────────────────────────────────────────────────────
+        stream:
+          # 目标帧率。实测 ImageGrab 在该机器上可跑到 20 fps，8 是画质/带宽的平衡点。
+          fps: 8
+          # 输出缩放（1.0 = 原始分辨率）。0.5 时 2560x1600 缩到 1280x800。
+          scale: 0.5
+          # JPEG 质量。实测 q70 半分辨率：单帧编码 5 ms / 102 KB。
+          quality: 70
+          # 单个观看者积压超过这个字节数就丢帧（latest-wins），绝不排队。
+          maxPendingBytes: 2097152
+          # 帧循环意外退出后的重连退避。
+          restartDelayMs: 3000
+
+        # ── 鉴权 ──────────────────────────────────────────────────────────
+        # 画面路由挂在 DSH 自己的 webServer 上，和 GUI 同源。
+        # <img> 标签发不了 Authorization 头，所以凭证走 URL 路径里的 HMAC token。
+        auth:
+          # token 有效期（秒）。页面会提前续期。
+          tokenTtlSeconds: 600
+
+        # ── HTTP 路由 ─────────────────────────────────────────────────────
+        routes:
+          # 本插件占用的路径前缀（不能与其它插件冲突）。
+          prefix: '/plugins/dsh-windows-desktop'
+
+        # ── 页面 ──────────────────────────────────────────────────────────
+        ui:
+          # 客户端页面的轮询间隔（秒），只在没有直播时用于取状态。
+          refreshSeconds: 10
+          # 是否在侧栏「面板列表」里显示入口。
+          showInSidebar: true
