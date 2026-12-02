@@ -1,55 +1,91 @@
 # dsh-windows-desktop
 
-给 DeepSeek Harness 装上「一台 Windows 电脑」：实时画面 + 完整的 Windows 工具面，装一个插件就够。
+给 DeepSeek Harness 装上「一台 Windows 电脑」：**实时画面 + 完整工具面**，装一个插件就够。
 
-## 它解决什么问题
+完整替代 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，并且多了一直可见的画面。
 
-DSH 跑在 Linux 上，Windows 那边什么也看不见。现有的 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 提供了 21 个工具（键鼠、PowerShell、注册表、进程、文件），但它是纯请求/响应——每一步你只能等它返回一张静态截图，无法知道 Agent 现在到底在屏幕上做什么。
+## 能力
 
-这个插件补上后半截：**把画面变成一条持续的流**，同时不重复实现工具面。
+**24 个工具**（比 Windows-MCP 的 21 个更全）：
 
-## 装什么 / 怎么看
+| 类别 | 工具 |
+|---|---|
+| 画面 | `screenshot`（PNG 落盘）、`display_info` |
+| UI 自动化 | `ui_tree`、`click_element`、`type_into` |
+| 键鼠 | `click`、`move_mouse_to`、`scroll`、`drag`、`press_key`、`type_text` |
+| 窗口 | `list_windows`、`activate_window`、`launch_app` |
+| 命令 | `powershell` |
+| 注册表 | `registry_read`、`registry_write` |
+| 进程 | `list_processes`、`kill_process` |
+| 文件 | `read_file`、`write_file`、`list_dir` |
+| 剪贴板 | `clipboard_get`、`clipboard_set` |
 
-```
+**实时画面**：`/plugins/dsh-windows-desktop/viewer`，原生 MJPEG 播放，8–13 fps。
+
+## 安装
+
+```bash
 dsh plugin --profile <profile> add <本目录>
 ```
 
-装完后：
+然后按 [agent/DEPLOY.md](agent/DEPLOY.md) 在被控机上部署一次 agent。
 
-- **画面**：侧栏「Windows 桌面」页，或直接开 `<DSH>/plugins/dsh-windows-desktop/viewer`
-- **工具**：`mcp__windows__*` 共 21 个，来自 Windows-MCP
-- **本插件自己的工具**：`windows_desktop_status`（查通道状态）、`windows_desktop_snapshot`（取当前一帧存成本地 JPEG）
+## 架构
 
-## 前置条件
+```
+DSH 主机 (Linux)                        被控机 (Windows, Session 1)
+┌──────────────────────────┐            ┌────────────────────────────┐
+│ 插件                      │  ssh -L    │ agent/server.py            │
+│  FrameChannel ────────────┼───────────▶│  :8201  MJPEG 帧服务       │
+│   拉 127.0.0.1:18201      │  18201     │  ImageGrab → JPEG          │
+│                           │            │                            │
+│  dsh-mcp-client ──────────┼───────────▶│  :8200  MCP streamable-http│
+│   连 127.0.0.1:18200      │  18200     │  24 个工具                 │
+└──────────────────────────┘            └────────────────────────────┘
+```
 
-被控机（Windows）需要：
+被控机上**只跑一个进程**，同时提供 MCP 与帧服务。
 
-1. 装好 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，以 ONLOGON 计划任务常驻；
-2. 部署本仓库的 `agent/frame_server.py`，同样用计划任务**以交互身份**拉起（`schtasks /it`）。这一步不能省——经 SSH 拉起的进程在 Session 0，抓不到桌面。
+## 三个硬约束（都是实测出来的）
 
-DSH 主机需要：
+1. **抓屏必须在被控机 Session 1**。插件在 Linux 上看不到 Windows 屏幕；经 SSH 拉起的进程在 Session 0 也抓不到（`OSError: screen grab failed`）。只有 `schtasks /it` 拉起的进程在 Session 1。
+2. **一切走本机回环**。DSH 装了全局代理，`no_proxy` 只含回环；直连 tailnet IP 会被吞。
+3. **隧道远端必须写 tailnet IP**。Windows 回环不跨 Session：服务在 Session 1，sshd 在 Session 0。
 
-3. 在 `~/.ssh/config` 里配好到被控机的别名；
-4. 在 profile 的 `cordis.patch.yml` 里填对 `host` 和 `remoteHost`。
+## 实测数据
 
-## 为什么这么设计
+2560×1600 的被控机：
 
-三条实测结论决定了架构（细节见 [docs/DETAIL.md](docs/DETAIL.md)）：
+| 项 | 数值 |
+|---|---|
+| 抓屏上限（ImageGrab） | 20 fps |
+| 端到端 MJPEG | **8–13 fps / 约 950 KB/s** |
+| 单帧（1280×800, q70） | 约 70–95 KB |
+| 首帧延迟 | < 1 秒 |
+| 工具调用（powershell） | 立即返回 |
 
-- 抓屏**必须**在 Windows 的 Session 1 里，否则 `ImageGrab` 直接报 `screen grab failed`；
-- 一切走本机回环，因为 DSH 的全局代理 `no_proxy` 只放行回环；
-- 隧道远端必须写 tailnet IP，因为 Windows 回环不跨会话共享。
+## 配置
 
-画面用原生 MJPEG，所以前端就是一张 `<img>`，没有解码代码、没有 WebSocket、不需要放行 CSP。
+在 profile 的 `cordis.patch.yml` 的 `config` 里：
 
-## 实测
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `host` | `altairpaca` | ssh 别名 |
+| `remoteHost` | 空 | 被控机 tailnet 地址 |
+| `remoteMcpPort` / `remoteFramePort` | `8200` / `8201` | 被控机端口 |
+| `localMcpPort` / `localFramePort` | `18200` / `18201` | 本机回环端口 |
+| `stream.fps` | `8` | 帧率 1–60 |
+| `stream.scale` | `0.5` | 缩放 0.1–1 |
+| `stream.quality` | `70` | JPEG 质量 10–95 |
+| `auth.frameKey` | 空 | 留空则自动生成，但两边必须一致 |
 
-2560×1600 的被控机：抓屏 20 fps，端到端 **8.6 fps / 约 820 KB/s**，每帧 95 KB。
+## 已知限制
 
-## 状态
-
-早期骨架。已经跑通的核心链路：隧道 → 帧服务器 → 拉流 → 切帧 → MJPEG 出给浏览器。UI（侧栏页面）与自动部署尚未完成。
+- **单被控机**。一条通道一个 `host`。
+- **只能看，不能点**。页面是纯监看；操作走工具。
+- **带宽**。950 KB/s 是 MJPEG 的代价。要更低就降 `fps` 或 `scale`。
+- 未在 Windows 10 以外的系统验证。
 
 ## 许可
 
-MIT。
+MIT。`agent/server.py` 的 UIA 能力依赖 [uiautomation](https://pypi.org/project/uiautomation/)（Apache-2.0），不 vendor 它的代码。
