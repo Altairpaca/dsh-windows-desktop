@@ -98,6 +98,13 @@ class FrameHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def log_error(self, fmt, *args):
+        # 客户端中途断开属于正常情况，不写日志。
+        text = fmt % args if args else fmt
+        if "Connection" in text or "Broken pipe" in text:
+            return
+        super().log_error(fmt, *args)
+
     def _authorized(self) -> bool:
         return self.key == "" or self.headers.get("X-Frame-Key", "") == self.key
 
@@ -168,7 +175,9 @@ class FrameHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 else:
                     time.sleep(0.01)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            # 观看者关页面/切网络时这些都会抛。它们是正常断连，不是错误，
+            # 必须吞掉 —— 否则每次有人关掉画面，日志里就多一段 traceback。
             return
 
 
