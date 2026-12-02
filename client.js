@@ -220,7 +220,9 @@ window.__ModuleLoader__.load({
           { style: S.frameWrap },
           h('iframe', {
             ref: frameRef,
-            src: VIEWER_ROUTE,
+            // embed=1：让 viewer 页收起自带的标题栏/状态栏，
+            // 因为外层 DesktopShell 已经画了一份。
+            src: VIEWER_ROUTE + '?embed=1',
             style: S.frame,
             title: '远端桌面画面',
             allow: 'fullscreen',

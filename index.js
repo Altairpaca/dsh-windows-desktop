@@ -237,7 +237,12 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     // 抓屏页：DSH 客户端 iframe 这个地址，普通浏览器也可以直接开。
+    //
+    // `?embed=1` 给 iframe 用：外层（client.js 的 DesktopShell）已经画了
+    // 工具栏，页面只保留画面，否则会看到双层标题栏。
     register('exact', `${prefix}/viewer`, async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const embed = url.searchParams.get('embed') === '1'
       sendText(
         res,
         200,
@@ -245,6 +250,7 @@ export function apply(ctx, rawConfig = {}) {
           prefix,
           refreshSeconds: config.ui.refreshSeconds,
           host: config.host,
+          embed,
         }),
       )
     })
