@@ -98,61 +98,62 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 侧栏图标：一块屏幕 + 一个状态点，与 icon.svg 同构。
+     * 侧栏图标：一台显示器 + 内部的信号线，与 icon.svg 同构。
      *
      * 关键契约：DSH 的 PanelIcon 用
      *   renderSlot('sidebar.panellist', { size, active }, { only: id })
      * 调用这里，外层 PanelRow 已经把它包成一个 <button>（带 tooltip、
      * aria-current 和点击 selectPanel）。所以这里只能返回**图标本身**，
      * 绝对不能再套 <button> —— 否则就是按钮嵌按钮，HTML 非法且会把
-     * 侧栏的 36px 行高撑坏。
+     * 侧栏 36px 的行高撑坏。
+     *
+     * 画法：只有描边 + currentColor，不依赖任何 bg-* 变量去"挖空" ——
+     * 侧栏背景在折叠/展开、亮/暗主题下不止一种，挖空会和背景对不上。
+     * 也不放彩色状态点：18px 下那个点会变成噪点，DSH 官方侧栏图标
+     * 一律是单色线性，跟着走才不突兀。
      */
     function DesktopIcon({ size, active } = {}) {
       const px = typeof size === 'number' && size > 0 ? size : 18
+      const tone = active ? 1 : 0.72
       return h(
         'svg',
         {
           width: px,
           height: px,
-          viewBox: '0 0 64 64',
+          viewBox: '0 0 24 24',
+          fill: 'none',
           'aria-hidden': 'true',
           style: { display: 'block' },
         },
-        // 屏幕主体：未选中时用 currentColor 的柔和版本，选中时更亮。
+        // 显示器外框。
         h('rect', {
-          x: 4,
-          y: 10,
-          width: 56,
-          height: 38,
-          rx: 4,
-          fill: 'currentColor',
-          opacity: active ? 1 : 0.78,
+          x: 2.6,
+          y: 4.2,
+          width: 18.8,
+          height: 13,
+          rx: 2.2,
+          stroke: 'currentColor',
+          strokeWidth: active ? 1.9 : 1.6,
+          opacity: tone,
         }),
-        // 屏幕内的三块"内容"，用背景色反白。
-        h('rect', { x: 9, y: 15, width: 21, height: 12, rx: 2, fill: 'var(--dsw-alias-bg-base)' }),
-        h('rect', {
-          x: 34,
-          y: 15,
-          width: 21,
-          height: 12,
-          rx: 2,
-          fill: 'var(--dsw-alias-bg-base)',
-          opacity: 0.6,
+        // 屏幕里的一条折线：暗示这是实时画面，而不是一个静态窗口。
+        // 18px 下最多容纳 3 个转折，再多就糊成一团。
+        h('path', {
+          d: 'M7 12.6l2.6-3 2.4 5 2.4-3.2h2.6',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          opacity: tone,
         }),
-        h('rect', {
-          x: 9,
-          y: 31,
-          width: 46,
-          height: 12,
-          rx: 2,
-          fill: 'var(--dsw-alias-bg-base)',
-          opacity: 0.4,
+        // 底座。
+        h('path', {
+          d: 'M9.2 20.3h5.6M12 17.2v3.1',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          opacity: tone,
         }),
-        // 支架。
-        h('rect', { x: 24, y: 50, width: 16, height: 3, rx: 1.5, fill: 'currentColor', opacity: 0.6 }),
-        h('rect', { x: 17, y: 55, width: 30, height: 3, rx: 1.5, fill: 'currentColor', opacity: 0.6 }),
-        // 状态点：表示"这是一台正在被实时观看的机器"。
-        h('circle', { cx: 53, cy: 12, r: 4.5, fill: '#35c759' }),
       )
     }
 
