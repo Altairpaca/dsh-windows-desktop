@@ -72,13 +72,24 @@ export function apply(ctx, rawConfig = {}) {
     onExit: (detail) => ctx.logger?.warn?.(`[windows-desktop] ${label} 隧道退出：${detail}`),
   })
 
-  // 帧服务器隧道：插件拉流的唯一通道。
+  // 帧隧道：插件拉流的通道。
   const frameTunnel = new SshTunnel({
     host: config.host,
     localPort: config.localFramePort,
     remoteHost: config.remoteHost,
     remotePort: config.remoteFramePort,
     events: tunnelLog('帧'),
+  })
+
+  // MCP 隧道：dsh-mcp-client 走这条去连被控机的工具面。
+  // 单独一条是因为两个端口的存活策略不同——MCP 断了要重连，帧断了也要重连，
+  // 但它们互不依赖，合成一条会让任一端的抖动拖垮另一端。
+  const mcpTunnel = new SshTunnel({
+    host: config.host,
+    localPort: config.localMcpPort,
+    remoteHost: config.remoteHost,
+    remotePort: config.remoteMcpPort,
+    events: tunnelLog('MCP'),
   })
 
   // ── 帧通道 ────────────────────────────────────────────────────────────────
@@ -127,9 +138,9 @@ export function apply(ctx, rawConfig = {}) {
       const frameKey = await frameKeyReady
       channel = makeChannel(frameKey)
       try {
-        await frameTunnel.start()
+        await Promise.all([frameTunnel.start(), mcpTunnel.start()])
       } catch (error) {
-        ctx.logger?.warn?.(`[windows-desktop] 帧隧道启动失败：${error?.message ?? error}`)
+        ctx.logger?.warn?.(`[windows-desktop] 隧道启动失败：${error?.message ?? error}`)
       }
       channel.start()
     })()
@@ -139,6 +150,7 @@ export function apply(ctx, rawConfig = {}) {
       clearTimeout(channelRestartTimer)
       channel?.stop()
       frameTunnel.stop()
+      mcpTunnel.stop()
     }
   }, 'windows-desktop: frame channel')
 
@@ -258,7 +270,10 @@ export function apply(ctx, rawConfig = {}) {
         ok: true,
         ...(channel?.status() ?? { ready: false, hasFrame: false }),
         viewers: viewers.size,
-        tunnel: { running: frameTunnel.running, port: frameTunnel.boundPort, errors: frameTunnel.errors },
+        tunnel: {
+          frame: { running: frameTunnel.running, port: frameTunnel.boundPort, errors: frameTunnel.errors },
+          mcp: { running: mcpTunnel.running, port: mcpTunnel.boundPort, errors: mcpTunnel.errors },
+        },
         limits: { ...config.stream },
       })
     })
@@ -269,6 +284,7 @@ export function apply(ctx, rawConfig = {}) {
       await readJsonBody(req)
       channel?.stop()
       frameTunnel.stop()
+      mcpTunnel.stop()
       stopped = false
       scheduleChannelRestart()
       sendJson(res, 200, { ok: true })
@@ -309,7 +325,10 @@ export function apply(ctx, rawConfig = {}) {
           ok: status.ready === true && status.hasFrame === true,
           ...status,
           viewers: viewers.size,
-          tunnel: { running: frameTunnel.running, port: frameTunnel.boundPort },
+          tunnel: {
+            frame: { running: frameTunnel.running, port: frameTunnel.boundPort },
+            mcp: { running: mcpTunnel.running, port: mcpTunnel.boundPort },
+          },
           viewerUrl: `${prefix}/viewer`,
         }
       },
