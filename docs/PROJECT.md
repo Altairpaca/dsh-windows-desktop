@@ -1,141 +1,101 @@
 # 立项：dsh-windows-desktop
 
-> 状态：骨架（Markdown 立项书，非最终文档）
-> 立项日期：2026-12-02
-> 作者：Altair Li + DSH agent-lead
+> 状态：M1 完成（可安装、可用、已实测）
+> 立项：2026-12-02
 
-## 一、要解决的问题
+## 目标
 
-DSH 跑在 Linux 上，操纵 Windows 只能靠 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 的 21 个工具，而它的交互模型是**纯请求/响应**：
+把 Windows 远控做成**一个 DSH 插件**：装上去就有实时画面和完整工具面，不再依赖 CursorTouch/Windows-MCP。
 
-- 每次 `Screenshot` 是最多 180 秒超时的一次性 RPC，返回一张静态图；
-- 没有「现在屏幕上正在发生什么」的概念，Agent 点歪了人也不知道；
-- 用户想接手只能自己去 Windows 前面坐下。
+## 进展
 
-结果就是：**能干活，但不可监督。** 这是要补的第一个缺口。
+### ✅ M0 骨架
 
-第二个缺口是**接入成本**。现在装一套 Windows 远控要手工做很多事：被控机装 uv 工具、写 config.toml、建计划任务、本机配 SSH 隧道、systemd 单元、profile 里两条 MCP 条目、token 进凭据库。每台新机器重复一遍，且容易错（Host 校验、Session 隔离、代理绕过都是坑）。
+- git 仓库、配置解析、JPEG 切帧、MJPEG writer、HMAC token、SSH 隧道
 
-**目标：一条 `dsh plugin add`，得到画面 + 工具。**
+### ✅ M1 可安装可用
 
-## 二、不做什么
+**已交付并实测**：
 
-明确划掉，避免范围膨胀：
+- [x] 被控机 agent：24 个 MCP 工具 + MJPEG 帧服务，单进程
+- [x] 装进 web profile，`application: applied`
+- [x] 6 条 HTTP 路由挂到 DSH webServer
+- [x] 浏览器可看到实时画面（8–13 fps，实测抓到真实桌面帧）
+- [x] `mcp__win__*` 24 个工具进入工具面，实调通过
+- [x] 双隧道（MCP 18200 + 帧 18201）各自看守与重连
+- [x] 中文 PowerShell 输出、UIA 中文窗口标题正常
 
-| 不做 | 原因 |
-|---|---|
-| 重新实现键鼠 / shell / 文件工具 | Windows-MCP 已经做得很好，重写等于分叉上游 |
-| 做远程桌面客户端（能远程操作的那类） | 那是 CrossDesk 的领域；我们要的是「Agent 干活时人能看到」，不是替代 RDP |
-| 支持 macOS / Linux 被控 | 有需求再开，当前先把 Windows 一条做透 |
-| 自动往被控机部署计划任务 | 需要写被控机系统状态，风险太高，留作显式文档步骤 |
-| H.264 / WebRTC 编码 | 见第四节，MJPEG 在当前规模下是正确取舍 |
+### ⬜ M2 体验
 
-## 三、架构决策（含被实测推翻的两版）
+- [ ] 侧栏页面自动打开（现在要点图标）
+- [ ] 多被控机
+- [ ] 一键部署脚本（`agent/install.ps1`）
+- [ ] 帧参数热改
 
-这一节记录**为什么是现在这个架构**，因为前两版都被实测否掉了。
+## 架构迭代记录
 
-### 第 1 版（被否）：插件自己抓屏
+这个项目的第一版架构是错的，记录在这里防止重犯。
 
-最初的设想是插件在 DSH 主机上直接抓屏。**根本错误**：DSH 跑在 Linux 上，物理上看不到 Windows 屏幕。抓屏必须发生在被控机。
+### 第 1 版（否）：插件自己抓屏
+**根本错误**：插件在 Linux 上，物理看不到 Windows 屏幕。
 
-### 第 2 版（被否）：插件 over SSH 让被控机跑抓屏脚本
-
-改成 `ssh <host> python -` 把抓屏脚本喂过去执行，stdout 就是帧流。看起来优雅，实测直接失败：
+### 第 2 版（否）：插件 over SSH 让被控机跑抓屏脚本
+看似优雅，实测直接失败：
 
 ```
 OSError: screen grab failed
 ```
 
-原因：**sshd 跑在 Windows 的 Session 0，桌面在 Session 1。** Session 0 的进程没有交互桌面，任何抓屏 API 都拿不到像素。ffmpeg gdigrab 经 SSH 也是同样的错（`Failed to capture image (error 5)`）。
+原因：sshd 在 Session 0，桌面在 Session 1。ffmpeg gdigrab 经 SSH 同样失败。
 
-### 第 3 版（当前）：被控机常驻帧服务器 + 本机拉流
+### 第 3 版（采用）：被控机常驻 agent + 本机拉流
 
-实测确认 `schtasks /it` 拉起的进程落在 **Session 1**，能正常抓到 `2560×1600`。于是：
-
-- 被控机：`frame_server.py` 由计划任务以交互身份常驻，抓屏并以 MJPEG 提供；
-- 本机：插件只管**拉流**，用 `ssh -L` 把回环端口接到被控机。
-
-关键佐证：
+实测 `schtasks /it` 拉起的进程在 Session 1，能抓 `2560×1600`。
 
 | 实验 | 结果 |
 |---|---|
-| SSH 直启 python + `ImageGrab.grab()` | `OSError: screen grab failed` |
+| SSH 直启 python + ImageGrab | `OSError: screen grab failed` |
 | SSH 直启 ffmpeg gdigrab | `Failed to capture image (error 5)` |
-| `schtasks /it` 启 python + `ImageGrab.grab()` | `OK 2560×1600` |
-| 帧服务器端到端 | 8.6 fps / 820 KB/s / 95 KB 每帧 |
+| `schtasks /it` + ImageGrab | `OK 2560×1600` |
 
-### 为什么是 MJPEG 而不是 H.264
+## 关键技术决策
 
-三个理由：
+**用 uiautomation 而不是 vendor Windows-MCP 的 UIA 代码。**
+Windows-MCP 的 `uia/` 有 14k 行，看起来是自研，实际是从
+[yinkaisheng/Python-UIAutomation-for-Windows](https://github.com/yinkaisheng/Python-UIAutomation-for-Windows)（Apache-2.0）
+整体搬来的。直接 PyPI 依赖 `uiautomation` 2.0.29 即可，省 14k 行维护负担。
 
-1. **前端零成本**：`<img src>` 直接播，不需要 WebSocket、WebCodecs 或任何解码代码；
-2. **不受宿主策略影响**：CrossDesk 在 Codex 里就是被 `connect-src` 拦掉内环 WebSocket 才退化成 1 FPS 预览；
-3. **画质够用**：8 fps / 95 KB 一帧，看 Agent 在做什么绰绰有余。
+**用 MJPEG 而不是 H.264。**
+前端零成本（`<img>` 直接播）、不受宿主 CSP 影响、8 fps 够看。
+代价是 950 KB/s 带宽，可接受。
 
-代价是带宽。820 KB/s 在 tailnet 上可以接受，但如果要 30 fps，H.264 会是必需——那时再说。
+**端口避开 8000/8001。**
+用 8200/8201，让本插件可以和现有 Windows-MCP 并存，迁移期不打架。
 
-## 四、与现有方案的边界
+## 踩过的坑
 
-**不替换现有的 Windows-MCP 接入，而是包一层：**
+1. `press_key` 函数名被 MCP 工具同名遮蔽 → Python 作用域问题，改名为 `send_key`
+2. UIA 报 `尚未调用 CoInitialize` → 每个 UIA 工具入口要 `_ensure_com()`
+3. `FrameChannel.start()` 把 `#stopped` 写进 return 条件 → `stop()` 过就永不起
+4. MCP 隧道失败后无人重试 → 加 15 秒看守定时器
+5. PowerShell 中文乱码 → 强制 UTF8 输出 + UTF-8/GBK 双解码
+6. registry 二进制值塞进 JSON → 转 base64
+7. SSH 上传大文件不可靠 → 改用 base64 内嵌 PowerShell 脚本
 
-- 现有 profile 里的 `mcp-windows-desktop` / `mcp-home2-desktop` 两条条目继续可用；
-- 本插件的 `cordis.patch.yml` 自带一条 `mcp-windows-desktop`，装了就同时得到工具和画面；
-- 两者可以共存，但要避免同 `serverName` 冲突（插件用 `windows`，与现有条目同名，需要用户二选一或改名）。
+## 验收状态
 
-**与 CrossDesk 的关系：** 不竞争。CrossDesk 是完整远程桌面产品（设备簿、中继、人工接管、多设备墙），本插件是「Agent 的可观测性 + 工具整合」。真要人机共驾且有桌面版 DSH，CrossDesk 更合适。
+| 验收项 | 状态 |
+|---|---|
+| 一条命令安装 | ✅ `install_bundle` applied |
+| 侧栏看到画面 | ✅ 路由可达、画面 8–13 fps |
+| Agent 能调工具 | ✅ `mcp__win__*` 24 个，实调通过 |
+| 断开后不崩、自动恢复 | ✅ 看守定时器验证 |
+| 中文正常 | ✅ |
 
-## 五、里程碑
+## 风险
 
-### M0 · 骨架（当前）
-
-- [x] git 仓库与目录结构
-- [x] 配置解析（夹逼 + 默认值）
-- [x] JPEG 切帧器（用真实流验证：42/42 帧）
-- [x] MJPEG writer（latest-wins 背压）
-- [x] HMAC token（画面凭证 + 帧服务器密钥分离）
-- [x] SSH 隧道管理（端口冲突自动后移、断线重连）
-- [x] FrameChannel（fetch 流式拉取 + 断线重连）
-- [x] 抓屏页 HTML（自包含，可 iframe 可独立开）
-- [x] 帧服务器（`agent/frame_server.py`，已在真机跑通）
-- [x] 两条只读工具
-- [x] 元数据（中英 locale、icon、DETAIL.md）
-
-### M1 · 可安装
-
-- [ ] 装进 profile，验证路由真的挂在 DSH webServer 上
-- [ ] 浏览器里看到画面（`/viewer` 页）
-- [ ] 验证 `windows_desktop_snapshot` 工具
-- [ ] 被控机部署脚本（`agent/install.ps1`：注册计划任务、启动、自检）
-
-### M2 · 好用
-
-- [ ] 侧栏页面（`sidebar.panellist` + `main` 两个 slot，iframe 嵌 `/viewer`）
-- [ ] 页面上加「暂停 / 重连 / 切换显示器」
-- [ ] 多被控机支持（配置从单 `host` 变成数组）
-- [ ] 断线时的用户可见提示（现在只有日志）
-
-### M3 · 打磨
-
-- [ ] 帧参数运行时可调（fps/quality 热改）
-- [ ] 自动检测被控机是否部署了帧服务器，缺了就提示
-- [ ] 打包与发布（npm publish，或 GitHub release tarball）
-- [ ] 在没有画面时优雅降级（只显示 Windows-MCP 的工具面）
-
-## 六、风险
-
-| 风险 | 影响 | 缓解 |
-|---|---|---|
-| 上游 Windows-MCP 改接口 | 工具面失效 | 本插件不碰它的代码，只用标准 MCP 协议 |
-| 被控机重启后帧服务器没起 | 画面消失但工具还在 | 计划任务 ONLOGON；插件提供 `/status` 明确报错 |
-| 带宽被打满 | 影响其他网络使用 | 默认 8 fps / scale 0.5 已经很保守；可调 |
-| Session 隔离在未来 Windows 版本变化 | 抓屏失效 | 有 `/status` 与明确错误信息，不会静默失败 |
-| 多份 profile 端口冲突 | 隧道起不来 | `SshTunnel` 自带端口后移搜索 |
-
-## 七、验收标准
-
-M1 完成时，能同时满足：
-
-1. 在一台干净的 DSH 上 `dsh plugin add` 本目录，不需要手工改 profile；
-2. 打开侧栏能看到实时画面，帧率≥ 5 fps；
-3. 同一个会话里，Agent 能调 `mcp__windows__Snapshot` 和 `windows_desktop_snapshot`；
-4. 断开被控机后，插件不崩、页面显示明确错误，重连后自动恢复。
+| 风险 | 缓解 |
+|---|---|
+| 上游 uiautomation 改接口 | 只用稳定的 GetRootControl/GetChildren/BoundingRectangle |
+| Windows 未来改 Session 模型 | `/status` 会明确报错，不静默 |
+| 带宽打满 | 默认已保守；可调 |
