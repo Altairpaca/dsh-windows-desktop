@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: JavaScript syntax
+        run: |
+          node --check index.js
+          node --check client.js
+          for f in lib/*.js; do node --check "$f"; done
+
+      - name: Manifest and locale JSON
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"
+          node -e "JSON.parse(require('fs').readFileSync('locale/zh.json','utf8'))"
+          node -e "JSON.parse(require('fs').readFileSync('locale/en.json','utf8'))"
+
+      - name: Patch YAML parses
+        run: |
+          npm install --no-save yaml
+          node -e "require('yaml').parse(require('fs').readFileSync('cordis.patch.yml','utf8'))"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Agent syntax
+        run: python -m py_compile agent/server.py
+
+      - name: Plugin module shape
+        run: |
+          node -e "
+          import('./index.js').then(m => {
+            if (typeof m.apply !== 'function') throw new Error('apply missing');
+            if (m.name !== 'windows-desktop') throw new Error('unexpected name');
+            console.log('ok:', m.name);
+          })"
+
+      - name: Package contents
+        run: npm pack --dry-run

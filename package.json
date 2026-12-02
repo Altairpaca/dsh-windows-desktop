@@ -21,7 +21,9 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "CONTRIBUTING.md",
+    ".github"
   ],
   "engines": {
     "node": ">=22",
