@@ -313,17 +313,44 @@ def _key_down(vk: int) -> None:
 def _key_up(vk: int) -> None:
     _send(INPUT(type=INPUT_KEYBOARD, union=_INPUTunion(ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, None))))
 
+def _vk_for_char(char: str) -> int | None:
+    """单字符 → 虚拟键码（当前键盘布局）。
+
+    KEYEVENTF_UNICODE 注入的字符完全不看修饰键，所以 Ctrl/Alt/Shift + 字符必须走
+    真实键码；字母数字直接取码，其余符号交给 VkKeyScanW 按布局解析。
+    """
+    if len(char) != 1:
+        return None
+    upper = char.upper()
+    if "A" <= upper <= "Z" or "0" <= upper <= "9":
+        return ord(upper)
+    try:
+        _user32.VkKeyScanW.restype = ctypes.c_short
+        code = int(_user32.VkKeyScanW(ctypes.c_wchar(char)))
+    except Exception:
+        return None
+    vk = code & 0xFF
+    return vk if vk not in (0x00, 0xFF) else None
+
+
 def send_key(key: str, modifiers: list | None = None) -> None:
+    mods = [_VK[m.upper()] for m in (modifiers or [])]
     code = _VK.get(key.upper())
     if code is None:
-        if len(key) == 1:
+        if len(key) != 1:
+            raise ValueError("unknown key: %s" % key)
+        # 没有修饰键时才退回 Unicode 注入：中文/emoji 都能进，但它不携带修饰键，
+        # 所以 Ctrl+A / Ctrl+L 这类组合键必须用真实键码发送。
+        if not mods:
             type_unicode(key)
             return
-        raise ValueError("unknown key: %s" % key)
-    mods = [_VK[m.upper()] for m in (modifiers or [])]
+        code = _vk_for_char(key)
+        if code is None:
+            raise ValueError("no keycode for %r on the active layout" % key)
     for mod in mods:
         _key_down(mod)
     try:
+        time.sleep(0.01)  # 修饰键先落地，避免目标应用只看字符键
         _key_down(code)
         _key_up(code)
     finally:
