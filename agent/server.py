@@ -17,15 +17,19 @@ dsh-windows-desktop agent —— 在被控机 Session 1 里运行，一个进程
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
+import hmac
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
 import winreg
+from urllib.parse import unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import psutil
@@ -420,6 +424,203 @@ def _find_control(scope, needle: str, want_enabled: bool = False, max_nodes: int
 def _split_hive(key_path: str):
     hive_name, _, sub = key_path.partition("\\")
     return _HIVES.get(hive_name.upper()), sub
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 浏览器桥：Chrome 扩展 ↔ agent（回环 WebSocket）
+#
+# 为什么不用 --remote-debugging-port：Chrome 136+ 一旦用默认 profile 启动就忽略
+# 这个开关（stderr: DevTools remote debugging requires a non-default data directory），
+# 而用户要的恰恰是「带登录态的那个 Chrome」。扩展本来就跑在 profile 内部，
+# 用 chrome.scripting / chrome.tabs 就能点、能读、能截图，不受那条限制。
+#
+# 拓扑：扩展 → ws://127.0.0.1:<bridge-port>?token=<key>（只绑回环）
+#       本进程 ←→ 扩展用 {id, cmd, params} / {id, ok, result} 一问一答。
+# ──────────────────────────────────────────────────────────────────────────────
+
+_BRIDGE: dict = {
+    "conn": None,
+    "out": queue.Queue(),
+    "pending": {},
+    "seq": 0,
+    "lock": threading.Lock(),
+    "info": {},
+    "started_at": None,
+    "last_seen": None,
+}
+
+
+def _bridge_log(line: str) -> None:
+    try:
+        path = os.path.join(os.environ.get("TEMP", "."), "dsh-browser-bridge.log")
+        if os.path.exists(path) and os.path.getsize(path) > 512 * 1024:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), line))
+    except Exception:
+        pass
+
+
+def _bridge_probe_path(conn) -> str:
+    for attr in ("request", "handshake_request"):
+        req = getattr(conn, attr, None)
+        if req is None:
+            continue
+        path = getattr(req, "path", None)
+        if isinstance(path, str):
+            return path
+    return ""
+
+
+def _bridge_authorized(conn, token: str) -> bool:
+    if not token:
+        return True
+    path = _bridge_probe_path(conn)
+    query = path.split("?", 1)[1] if "?" in path else ""
+    got = ""
+    for part in query.split("&"):
+        if part.startswith("token="):
+            got = unquote(part[6:])
+    if got and hmac.compare_digest(got, token):
+        return True
+    # URL 里没带或带错时，再给一次机会：扩展连上后会先发 hello {token}
+    try:
+        first = conn.recv(timeout=8)
+    except Exception:
+        return False
+    try:
+        msg = json.loads(first)
+    except Exception:
+        return False
+    if msg.get("type") != "hello":
+        return False
+    return hmac.compare_digest(str(msg.get("token", "")), token)
+
+
+def _bridge_reader(conn) -> None:
+    for raw in conn:
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            continue
+        if msg.get("type") == "ping":
+            _BRIDGE["last_seen"] = time.time()
+            continue
+        cid = msg.get("id")
+        if cid is None or "ok" not in msg:
+            continue
+        with _BRIDGE["lock"]:
+            box = _BRIDGE["pending"].pop(cid, None)
+        if box is not None:
+            box["reply"] = msg
+            box["event"].set()
+
+
+def _bridge_writer(conn) -> None:
+    while True:
+        payload = _BRIDGE["out"].get()
+        if payload is None:
+            return
+        try:
+            conn.send(payload)
+        except Exception:
+            return
+
+
+def _bridge_handler(conn) -> None:
+    global _bridge_token
+    if not _bridge_authorized(conn, _bridge_token):
+        _bridge_log("auth rejected (path=%r)" % _bridge_probe_path(conn))
+        try:
+            conn.close(code=4401, reason="bad token")
+        except Exception:
+            pass
+        return
+    _bridge_log("extension connected")
+    with _BRIDGE["lock"]:
+        _BRIDGE["conn"] = conn
+        _BRIDGE["pending"].clear()
+        while not _BRIDGE["out"].empty():
+            try:
+                _BRIDGE["out"].get_nowait()
+            except Exception:
+                break
+        _BRIDGE["info"] = {}
+    threading.Thread(target=_bridge_writer, args=(conn,), daemon=True).start()
+    try:
+        _bridge_reader(conn)
+    finally:
+        _BRIDGE["out"].put(None)
+        with _BRIDGE["lock"]:
+            if _BRIDGE["conn"] is conn:
+                _BRIDGE["conn"] = None
+                pending, _BRIDGE["pending"] = _BRIDGE["pending"], {}
+        for box in pending.values():
+            box["reply"] = {"ok": False, "error": "extension disconnected"}
+            box["event"].set()
+
+
+_bridge_token = ""
+
+
+def bridge_start(port: int, token: str) -> None:
+    """在被控端回环起 WS 服务（扩展会主动连上来）。"""
+    global _bridge_token
+    _bridge_token = token
+    try:
+        from websockets.sync.server import serve as _ws_serve
+    except Exception as exc:  # 没装 websockets 就只报错，不影响其它工具
+        sys.stderr.write("BRIDGE_UNAVAILABLE %s\n" % exc)
+        return
+
+    def _run():
+        try:
+            with _ws_serve(_bridge_handler, "127.0.0.1", port, ping_interval=20, ping_timeout=60) as server:
+                _BRIDGE["started_at"] = time.time()
+                sys.stderr.write("BRIDGE_READY 127.0.0.1:%d\n" % port)
+                sys.stderr.flush()
+                server.serve_forever()
+        except Exception as exc:
+            sys.stderr.write("BRIDGE_ERROR %s\n" % exc)
+            sys.stderr.flush()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def bridge_call(cmd: str, params: dict | None = None, timeout: float = 40.0):
+    with _BRIDGE["lock"]:
+        conn = _BRIDGE["conn"]
+        if conn is None:
+            raise RuntimeError(
+                "浏览器扩展没连上：在 Chrome 里加载/启用 dsh-chrome-bridge 扩展，"
+                "并把桥地址填成 ws://127.0.0.1:<bridge-port>"
+            )
+        _BRIDGE["seq"] += 1
+        cid = "c%d" % _BRIDGE["seq"]
+        box = {"event": threading.Event(), "reply": None}
+        _BRIDGE["pending"][cid] = box
+        _BRIDGE["out"].put(json.dumps({"id": cid, "cmd": cmd, "params": params or {}}))
+    try:
+        if not box["event"].wait(timeout):
+            raise TimeoutError("扩展 %.0fs 内没回应 %s" % (timeout, cmd))
+        reply = box["reply"] or {}
+    finally:
+        with _BRIDGE["lock"]:
+            _BRIDGE["pending"].pop(cid, None)
+    if not reply.get("ok"):
+        raise RuntimeError(reply.get("error") or "扩展返回失败")
+    return reply.get("result")
+
+
+def _browser(fn, *args, **kwargs):
+    """把扩展异常收敛成 {ok:false, error}，避免 MCP 调用直接炸。"""
+    try:
+        result = fn(*args, **kwargs)
+        if isinstance(result, dict):
+            return {"ok": True, **result}
+        return {"ok": True, "result": result}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def build_mcp():
@@ -1160,6 +1361,218 @@ def build_mcp():
             "stderr": _decode_console(completed.stderr)[-1000:],
         }
 
+    # ── 浏览器（Chrome 扩展桥，默认 profile 也能用）─────────────────────────
+
+    @mcp.tool
+    def browser_status() -> dict:
+        """Check whether the browser extension is connected to this agent.
+
+        Returns connected state, bridge port, how long it has been up, and the
+        extension's own reported version when it answers a ping.
+        """
+        with _BRIDGE["lock"]:
+            connected = _BRIDGE["conn"] is not None
+            started = _BRIDGE["started_at"]
+            last = _BRIDGE["last_seen"]
+        out = {
+            "ok": True,
+            "connected": connected,
+            "started_at": started,
+            "last_seen": last,
+            "pending": len(_BRIDGE["pending"]),
+        }
+        if connected:
+            try:
+                out["extension"] = bridge_call("ping", {}, timeout=10)
+            except Exception as exc:
+                out["ok"] = False
+                out["error"] = str(exc)
+        return out
+
+    @mcp.tool
+    def browser_tabs(all_windows: bool = False) -> dict:
+        """List the browser's tabs (id, title, url, active, pinned).
+
+        Args:
+            all_windows: list every window's tabs instead of only the current one.
+        """
+        return _browser(lambda: {"tabs": bridge_call("tabs.list", {"all": bool(all_windows)})})
+
+    @mcp.tool
+    def browser_open(url: str, new_tab: bool = False, tab_id: int | None = None) -> dict:
+        """Open a URL, either in a new tab or by navigating an existing one.
+
+        Args:
+            url: absolute URL to open.
+            new_tab: true creates a tab and leaves the current page alone.
+            tab_id: target tab for in-place navigation; defaults to the active tab.
+        """
+        if new_tab:
+            return _browser(lambda: bridge_call("tab.create", {"url": url}))
+        return _browser(lambda: bridge_call("nav.goto", {"url": url, "tabId": tab_id}))
+
+    @mcp.tool
+    def browser_tab(action: str, tab_id: int | None = None) -> dict:
+        """Activate or close a tab.
+
+        Args:
+            action: "activate" or "close".
+            tab_id: tab to act on; defaults to the active tab.
+        """
+        cmd = {"activate": "tab.activate", "close": "tab.close"}.get(action)
+        if cmd is None:
+            return {"ok": False, "error": "action must be activate or close"}
+        return _browser(lambda: bridge_call(cmd, {"tabId": tab_id}))
+
+    @mcp.tool
+    def browser_read(
+        tab_id: int | None = None,
+        selector: str = "",
+        links: bool = False,
+        max_chars: int = 20000,
+    ) -> dict:
+        """Read the visible text of a page (optionally one element).
+
+        Args:
+            tab_id: tab to read; defaults to the active tab.
+            selector: CSS selector limiting the read to one subtree.
+            links: also return the subtree's links (text + href, deduped, max 200).
+            max_chars: truncate the text at this many characters.
+        """
+        return _browser(
+            lambda: bridge_call(
+                "page.read",
+                {
+                    "tabId": tab_id,
+                    "selector": selector or None,
+                    "links": bool(links),
+                    "maxChars": max(500, int(max_chars)),
+                },
+            )
+        )
+
+    @mcp.tool
+    def browser_click(selector: str, tab_id: int | None = None) -> dict:
+        """Click the first element matching a CSS selector (script-level click).
+
+        Args:
+            selector: CSS selector of the element to click.
+            tab_id: tab to act on; defaults to the active tab.
+        """
+        return _browser(lambda: bridge_call("page.click", {"selector": selector, "tabId": tab_id}))
+
+    @mcp.tool
+    def browser_click_text(text: str, tab_id: int | None = None, nth: int = 0) -> dict:
+        """Click the element whose visible text matches (exact first, then contains).
+
+        Args:
+            text: visible label to look for, e.g. a button caption.
+            tab_id: tab to act on; defaults to the active tab.
+            nth: pick the nth-best match when several elements carry the text.
+        """
+        return _browser(
+            lambda: bridge_call("page.clickText", {"text": text, "tabId": tab_id, "nth": int(nth)})
+        )
+
+    @mcp.tool
+    def browser_type(
+        selector: str,
+        text: str,
+        submit: bool = False,
+        tab_id: int | None = None,
+    ) -> dict:
+        """Type into an input/textarea: sets the value and fires input/change.
+
+        Args:
+            selector: CSS selector of the field.
+            text: text to put in the field (replaces the current value).
+            submit: press Enter / submit the form afterwards.
+            tab_id: tab to act on; defaults to the active tab.
+        """
+        return _browser(
+            lambda: bridge_call(
+                "page.type",
+                {"selector": selector, "text": text, "submit": bool(submit), "tabId": tab_id},
+            )
+        )
+
+    @mcp.tool
+    def browser_find(
+        text: str = "",
+        selector: str = "a,button,[role=button],input,textarea,[contenteditable=true]",
+        tab_id: int | None = None,
+    ) -> dict:
+        """List interactive elements on the page, optionally filtered by label.
+
+        Args:
+            text: case-insensitive substring to keep; empty lists everything.
+            selector: base selector for candidates.
+            tab_id: tab to inspect; defaults to the active tab.
+        """
+        return _browser(
+            lambda: bridge_call("page.find", {"text": text or None, "selector": selector, "tabId": tab_id})
+        )
+
+    @mcp.tool
+    def browser_eval(code: str, tab_id: int | None = None, world: str = "main") -> dict:
+        """Evaluate a JavaScript expression in the page and return its value.
+
+        Args:
+            code: expression (or statements) to run in the page context.
+            tab_id: tab to run in; defaults to the active tab.
+            world: "main" runs with the page's own JS context, "isolated" in the
+                content-script world (does not see page globals).
+        """
+        return _browser(
+            lambda: bridge_call("page.eval", {"code": code, "tabId": tab_id, "world": world}, timeout=60)
+        )
+
+    @mcp.tool
+    def browser_wait(selector: str, tab_id: int | None = None, timeout_ms: int = 15000) -> dict:
+        """Wait until a selector exists on the page.
+
+        Args:
+            selector: CSS selector to wait for.
+            tab_id: tab to watch; defaults to the active tab.
+            timeout_ms: give up after this many milliseconds.
+        """
+        return _browser(
+            lambda: bridge_call("page.wait", {"selector": selector, "tabId": tab_id, "timeoutMs": int(timeout_ms)})
+        )
+
+    @mcp.tool
+    def browser_scroll(delta_y: int = 600, tab_id: int | None = None) -> dict:
+        """Scroll the page vertically.
+
+        Args:
+            delta_y: pixels to scroll; positive goes down.
+            tab_id: tab to scroll; defaults to the active tab.
+        """
+        return _browser(lambda: bridge_call("page.scroll", {"deltaY": int(delta_y), "tabId": tab_id}))
+
+    @mcp.tool
+    def browser_screenshot(tab_id: int | None = None, save_path: str = "") -> dict:
+        """Capture the visible area of a tab as a PNG file.
+
+        Args:
+            tab_id: tab to capture; defaults to the active tab (must be visible).
+            save_path: absolute path for the PNG; omit to write into %TEMP%.
+        """
+        def _go():
+            res = bridge_call("page.screenshot", {"tabId": tab_id}, timeout=60)
+            data = (res or {}).get("dataUrl", "")
+            if "," not in data:
+                raise RuntimeError("扩展没返回图片数据")
+            raw = base64.b64decode(data.split(",", 1)[1])
+            target = save_path or os.path.join(
+                os.environ.get("TEMP", "."), "dsh-browser-%d.png" % int(time.time() * 1000)
+            )
+            with open(target, "wb") as fh:
+                fh.write(raw)
+            return {"path": target, "bytes": len(raw), "tab_id": res.get("tabId")}
+
+        return _browser(_go)
+
     return mcp
 
 
@@ -1179,9 +1592,14 @@ def main() -> None:
     parser.add_argument("--quality", type=int, default=70)
     parser.add_argument("--all-screens", action="store_true")
     parser.add_argument("--no-frames", action="store_true")
+    parser.add_argument("--bridge-port", type=int, default=8202)
+    parser.add_argument("--no-bridge", action="store_true")
     args = parser.parse_args()
 
     FrameHandler.key = args.key
+
+    if not args.no_bridge:
+        bridge_start(args.bridge_port, args.key)
 
     if not args.no_frames:
         threading.Thread(

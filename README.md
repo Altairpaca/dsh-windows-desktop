@@ -7,7 +7,7 @@
 
 ## 能力
 
-**29 个工具**：
+**42 个工具**（29 个系统 + 13 个浏览器）：
 
 | 类别 | 工具 |
 |---|---|
@@ -23,6 +23,7 @@
 | 等待 | `wait`、`wait_for`（条件轮询窗口/元素） |
 | 批量 | `multi_select`、`multi_edit` |
 | 通知 | `notification`（Windows toast） |
+| 浏览器 | `browser_status`、`browser_tabs`、`browser_open`、`browser_tab`、`browser_read`、`browser_click`、`browser_click_text`、`browser_type`、`browser_find`、`browser_eval`、`browser_wait`、`browser_scroll`、`browser_screenshot` |
 
 **实时画面**：`/plugins/dsh-windows-desktop/viewer`，原生 MJPEG 播放，8–13 fps。
 
