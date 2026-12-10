@@ -427,15 +427,22 @@ def _split_hive(key_path: str):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 浏览器桥：Chrome 扩展 ↔ agent（回环 WebSocket）
+# 浏览器桥：Chrome 扩展 ↔ agent（回环 WebSocket + 点对点密钥鉴权与加密）
 #
-# 为什么不用 --remote-debugging-port：Chrome 136+ 一旦用默认 profile 启动就忽略
-# 这个开关（stderr: DevTools remote debugging requires a non-default data directory），
-# 而用户要的恰恰是「带登录态的那个 Chrome」。扩展本来就跑在 profile 内部，
-# 用 chrome.scripting / chrome.tabs 就能点、能读、能截图，不受那条限制。
+# 为什么不用 --remote-debugging-port：Chrome 136+ 一旦用默认 profile 启动就忽略这个
+# 开关（stderr: DevTools remote debugging requires a non-default data directory），
+# 而用户要的恰恰是「带登录态的那个 Chrome」。扩展跑在 profile 内部，用
+# chrome.scripting / chrome.tabs 就能点、能读、能截图，不受那条限制。
 #
-# 拓扑：扩展 → ws://127.0.0.1:<bridge-port>?token=<key>（只绑回环）
-#       本进程 ←→ 扩展用 {id, cmd, params} / {id, ok, result} 一问一答。
+# 链路安全（不信任任何一层网络，也不信任只是「回环所以安全」）：
+#   1. 默认只绑 127.0.0.1；要跨机时把 --bridge-host 换成 tailnet 地址即可，同一套
+#      握手照样成立（此时还应配 Windows 防火墙只放行 tailnet 网段）。
+#   2. 双方各持长期 P-256 身份密钥：agent 私钥落盘 bridge-identity.pem，扩展私钥
+#      存在扩展自己的 storage 里；双方 pin 对方公钥（首次连接 TOFU 落盘，之后不匹配
+#      一律拒绝），等价于 SSH 的 host key / authorized_keys。
+#   3. 握手用临时 ECDH(P-256) → HKDF-SHA256 派生两条会话密钥；双方对 transcript 哈希
+#      签名并互相验签，验不过即断开。
+#   4. 握手后每一帧都是 AES-256-GCM，帧头带单调序号防重放；明文不出进程。
 # ──────────────────────────────────────────────────────────────────────────────
 
 _BRIDGE: dict = {
@@ -444,7 +451,8 @@ _BRIDGE: dict = {
     "pending": {},
     "seq": 0,
     "lock": threading.Lock(),
-    "info": {},
+    "send": None,
+    "peer": "",
     "started_at": None,
     "last_seen": None,
 }
@@ -461,46 +469,188 @@ def _bridge_log(line: str) -> None:
         pass
 
 
-def _bridge_probe_path(conn) -> str:
-    for attr in ("request", "handshake_request"):
-        req = getattr(conn, attr, None)
-        if req is None:
-            continue
-        path = getattr(req, "path", None)
-        if isinstance(path, str):
-            return path
-    return ""
+def _bridge_dir() -> str:
+    return os.path.dirname(os.path.abspath(__file__))
 
 
-def _bridge_authorized(conn, token: str) -> bool:
-    if not token:
-        return True
-    path = _bridge_probe_path(conn)
-    query = path.split("?", 1)[1] if "?" in path else ""
-    got = ""
-    for part in query.split("&"):
-        if part.startswith("token="):
-            got = unquote(part[6:])
-    if got and hmac.compare_digest(got, token):
-        return True
-    # URL 里没带或带错时，再给一次机会：扩展连上后会先发 hello {token}
-    try:
-        first = conn.recv(timeout=8)
-    except Exception:
-        return False
-    try:
-        msg = json.loads(first)
-    except Exception:
-        return False
-    if msg.get("type") != "hello":
-        return False
-    return hmac.compare_digest(str(msg.get("token", "")), token)
+def _bridge_identity():
+    """agent 的长期身份密钥（P-256）。私钥落盘，公钥 SPKI DER。"""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
 
-
-def _bridge_reader(conn) -> None:
-    for raw in conn:
+    path = os.path.join(_bridge_dir(), "bridge-identity.pem")
+    if os.path.exists(path):
+        with open(path, "rb") as fh:
+            priv = serialization.load_pem_private_key(fh.read(), password=None)
+    else:
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pem = priv.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        with open(path, "wb") as fh:
+            fh.write(pem)
         try:
-            msg = json.loads(raw)
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        _bridge_log("generated agent identity key")
+    pub = priv.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    return priv, pub
+
+
+def _bridge_peer_allowed(pub_b64: str) -> bool:
+    """扩展公钥白名单。首个连接 TOFU 落盘，之后必须完全一致。"""
+    import hashlib
+
+    path = os.path.join(_bridge_dir(), "bridge-peers.json")
+    peers = []
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                peers = json.load(fh)
+        except Exception:
+            peers = []
+    if pub_b64 in peers:
+        return True
+    if not peers:
+        peers.append(pub_b64)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(peers, fh, indent=2)
+        fp = hashlib.sha256(base64.b64decode(pub_b64)).hexdigest()[:32]
+        _bridge_log("TOFU pinned extension key sha256:%s" % fp)
+        return True
+    return False
+
+
+_RAW_SIG_CACHE: dict = {}
+
+
+def _der_to_raw(der: bytes) -> bytes:
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    r, s = decode_dss_signature(der)
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def _raw_to_der(raw: bytes) -> bytes:
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+    if len(raw) != 64:
+        raise ValueError("bad raw signature length %d" % len(raw))
+    return encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+
+
+class _Channel:
+    """单方向 AEAD 通道：每帧 8 字节序号 + AES-256-GCM 密文。"""
+
+    def __init__(self, key: bytes, direction: int):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        self._aead = AESGCM(key)
+        self._dir = direction
+        self._send_seq = 0
+        self._recv_seq = -1
+        self._lock = threading.Lock()
+
+    def _nonce(self, seq: int) -> bytes:
+        return b"\x00\x00\x00" + bytes([self._dir]) + seq.to_bytes(8, "big")
+
+    def seal(self, plain: bytes) -> bytes:
+        with self._lock:
+            seq = self._send_seq
+            self._send_seq += 1
+            return seq.to_bytes(8, "big") + self._aead.encrypt(self._nonce(seq), plain, None)
+
+    def open(self, frame: bytes) -> bytes:
+        if len(frame) < 9:
+            raise ValueError("short frame")
+        seq = int.from_bytes(frame[:8], "big")
+        with self._lock:
+            if seq <= self._recv_seq:
+                raise ValueError("replayed frame seq=%d" % seq)
+            plain = self._aead.decrypt(self._nonce(seq), bytes(frame[8:]), None)
+            self._recv_seq = seq
+        return plain
+
+
+def _bridge_handshake(conn):
+    """三段握手：h1(ephC,idC) → h2(ephS,idS,sigS) → h3(sigC)。返回 (收, 发) 两个通道。"""
+    import hashlib
+
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    raw = conn.recv(timeout=15)
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("utf-8", "replace")
+    msg = json.loads(raw)
+    if msg.get("t") != "h1":
+        raise ValueError("expected handshake h1")
+    eph_c = base64.b64decode(msg["ephC"])
+    id_c = base64.b64decode(msg["idC"])
+    if not _bridge_peer_allowed(base64.b64encode(id_c).decode()):
+        raise PermissionError("extension key is not in bridge-peers.json")
+
+    id_c_pub = serialization.load_der_public_key(id_c)
+    eph_c_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), eph_c)
+
+    priv, pub_der = _bridge_identity()
+    eph_s = ec.generate_private_key(ec.SECP256R1())
+    eph_s_pub = eph_s.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+
+    th = hashlib.sha256(b"dsh-bridge-v1" + eph_c + eph_s_pub + id_c + pub_der).digest()
+    sig_s = _der_to_raw(priv.sign(th, ec.ECDSA(hashes.SHA256())))
+    conn.send(
+        json.dumps(
+            {
+                "t": "h2",
+                "ephS": base64.b64encode(eph_s_pub).decode(),
+                "idS": base64.b64encode(pub_der).decode(),
+                "sig": base64.b64encode(sig_s).decode(),
+            }
+        )
+    )
+
+    reply_raw = conn.recv(timeout=15)
+    if isinstance(reply_raw, (bytes, bytearray)):
+        reply_raw = bytes(reply_raw).decode("utf-8", "replace")
+    reply = json.loads(reply_raw)
+    if reply.get("t") != "h3":
+        raise ValueError("expected handshake h3")
+    id_c_pub.verify(
+        _raw_to_der(base64.b64decode(reply["sig"])), th, ec.ECDSA(hashes.SHA256())
+    )
+
+    ikm = eph_s.exchange(ec.ECDH(), eph_c_pub)
+    salt = hashlib.sha256(th).digest()
+
+    def _k(info: bytes) -> bytes:
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(ikm)
+
+    return _Channel(_k(b"dsh-bridge-v1 c2s"), 1), _Channel(_k(b"dsh-bridge-v1 s2c"), 2)
+
+
+def _bridge_reader(conn, recv_ch) -> None:
+    for frame in conn:
+        _BRIDGE["last_seen"] = time.time()
+        if not isinstance(frame, (bytes, bytearray)):
+            _bridge_log("rx non-binary frame: %r" % (str(frame)[:60],))
+            continue
+        try:
+            plain = recv_ch.open(frame)
+        except Exception as exc:
+            _bridge_log("frame rejected: %r" % (exc,))
+            raise
+        _bridge_log("rx %d bytes" % len(plain))
+        try:
+            msg = json.loads(plain)
         except Exception:
             continue
         if msg.get("type") == "ping":
@@ -516,75 +666,81 @@ def _bridge_reader(conn) -> None:
             box["event"].set()
 
 
-def _bridge_writer(conn) -> None:
+def _bridge_writer(conn, send_ch) -> None:
     while True:
         payload = _BRIDGE["out"].get()
         if payload is None:
             return
         try:
-            conn.send(payload)
-        except Exception:
+            conn.send(send_ch.seal(payload))
+        except Exception as exc:
+            _bridge_log("send failed: %r" % (exc,))
             return
 
 
 def _bridge_handler(conn) -> None:
-    global _bridge_token
-    if not _bridge_authorized(conn, _bridge_token):
-        _bridge_log("auth rejected (path=%r)" % _bridge_probe_path(conn))
+    try:
+        recv_ch, send_ch = _bridge_handshake(conn)
+    except Exception as exc:
+        _bridge_log("handshake rejected: %s" % exc)
         try:
-            conn.close(code=4401, reason="bad token")
+            conn.close(code=4401, reason="handshake failed")
         except Exception:
             pass
         return
-    _bridge_log("extension connected")
+
+    peer = conn.remote_address[0] if getattr(conn, "remote_address", None) else "?"
+    _bridge_log("extension authenticated from %s" % peer)
     with _BRIDGE["lock"]:
         _BRIDGE["conn"] = conn
+        _BRIDGE["send"] = send_ch
+        _BRIDGE["peer"] = peer
         _BRIDGE["pending"].clear()
         while not _BRIDGE["out"].empty():
             try:
                 _BRIDGE["out"].get_nowait()
             except Exception:
                 break
-        _BRIDGE["info"] = {}
-    threading.Thread(target=_bridge_writer, args=(conn,), daemon=True).start()
+    threading.Thread(target=_bridge_writer, args=(conn, send_ch), daemon=True).start()
+    pending = {}
     try:
-        _bridge_reader(conn)
+        _bridge_reader(conn, recv_ch)
+    except Exception:
+        pass
     finally:
         _BRIDGE["out"].put(None)
         with _BRIDGE["lock"]:
             if _BRIDGE["conn"] is conn:
                 _BRIDGE["conn"] = None
+                _BRIDGE["send"] = None
                 pending, _BRIDGE["pending"] = _BRIDGE["pending"], {}
         for box in pending.values():
             box["reply"] = {"ok": False, "error": "extension disconnected"}
             box["event"].set()
 
 
-_bridge_token = ""
-
-
-def bridge_start(port: int, token: str) -> None:
-    """在被控端回环起 WS 服务（扩展会主动连上来）。"""
-    global _bridge_token
-    _bridge_token = token
+def bridge_start(host: str, port: int) -> bool:
+    """起桥服务。默认只绑回环；跨机时把 host 换成 tailnet 地址。"""
     try:
         from websockets.sync.server import serve as _ws_serve
-    except Exception as exc:  # 没装 websockets 就只报错，不影响其它工具
+    except Exception as exc:
         sys.stderr.write("BRIDGE_UNAVAILABLE %s\n" % exc)
-        return
+        return False
 
     def _run():
         try:
-            with _ws_serve(_bridge_handler, "127.0.0.1", port, ping_interval=20, ping_timeout=60) as server:
+            with _ws_serve(_bridge_handler, host, port, ping_interval=20, ping_timeout=60) as server:
                 _BRIDGE["started_at"] = time.time()
-                sys.stderr.write("BRIDGE_READY 127.0.0.1:%d\n" % port)
+                sys.stderr.write("BRIDGE_READY %s:%d\n" % (host, port))
                 sys.stderr.flush()
+                _bridge_log("bridge listening on %s:%d" % (host, port))
                 server.serve_forever()
         except Exception as exc:
             sys.stderr.write("BRIDGE_ERROR %s\n" % exc)
-            sys.stderr.flush()
+            _bridge_log("bridge error: %s" % exc)
 
     threading.Thread(target=_run, daemon=True).start()
+    return True
 
 
 def bridge_call(cmd: str, params: dict | None = None, timeout: float = 40.0):
@@ -592,14 +748,16 @@ def bridge_call(cmd: str, params: dict | None = None, timeout: float = 40.0):
         conn = _BRIDGE["conn"]
         if conn is None:
             raise RuntimeError(
-                "浏览器扩展没连上：在 Chrome 里加载/启用 dsh-chrome-bridge 扩展，"
-                "并把桥地址填成 ws://127.0.0.1:<bridge-port>"
+                "浏览器扩展没连上：Chrome 里启用 DSH Browser Bridge 扩展（它只连本机回环），"
+                "并确认 token/密钥没变"
             )
         _BRIDGE["seq"] += 1
         cid = "c%d" % _BRIDGE["seq"]
         box = {"event": threading.Event(), "reply": None}
         _BRIDGE["pending"][cid] = box
-        _BRIDGE["out"].put(json.dumps({"id": cid, "cmd": cmd, "params": params or {}}))
+        _BRIDGE["out"].put(
+            json.dumps({"id": cid, "cmd": cmd, "params": params or {}}, ensure_ascii=False).encode("utf-8")
+        )
     try:
         if not box["event"].wait(timeout):
             raise TimeoutError("扩展 %.0fs 内没回应 %s" % (timeout, cmd))
@@ -1592,6 +1750,7 @@ def main() -> None:
     parser.add_argument("--quality", type=int, default=70)
     parser.add_argument("--all-screens", action="store_true")
     parser.add_argument("--no-frames", action="store_true")
+    parser.add_argument("--bridge-host", default="127.0.0.1")
     parser.add_argument("--bridge-port", type=int, default=8202)
     parser.add_argument("--no-bridge", action="store_true")
     args = parser.parse_args()
@@ -1599,7 +1758,7 @@ def main() -> None:
     FrameHandler.key = args.key
 
     if not args.no_bridge:
-        bridge_start(args.bridge_port, args.key)
+        bridge_start(args.bridge_host, args.bridge_port)
 
     if not args.no_frames:
         threading.Thread(
