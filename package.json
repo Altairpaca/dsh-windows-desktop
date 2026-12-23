@@ -4,6 +4,9 @@
   "description": "Windows desktop for DeepSeek Harness: live screen stream plus a full native Windows tool surface (29 tools: keyboard/mouse, UIA, PowerShell, registry, process, file, clipboard), installed as one plugin.",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test tests/manifest.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -27,7 +30,7 @@
   ],
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.2-rc.1 <0.3.0 || >=0.4.0-alpha.1 <0.4.1-0"
   },
   "keywords": [
     "dsh",
